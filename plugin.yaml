@@ -1,5 +1,5 @@
 name: kanban-gantt
-version: "1.14.0"
+version: "1.14.1"
 description: "Interactive Gantt timeline, Initiative Spark lineage, and dependency graph for Hermes kanban boards — ships both the Hermes Desktop page and a full Hermes Web Dashboard UI (/kanban-gantt), plus a vendor-neutral backend extension seam (KANBAN_GANTT_ENRICHER + KANBAN_GANTT_READ_ONLY). Zero API keys."
 author: e-is
 kind: standalone

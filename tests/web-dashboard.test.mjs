@@ -142,5 +142,9 @@ test('web dashboard bundle registers kanban-gantt and renders Initiatives, Graph
     assert.ok(rendered.includes('Origin Lineage'), `${mode}: renders Origin Lineage toggle`)
     assert.ok(rendered.includes('Read-only'), `${mode}: renders Read-only indicator`)
     assert.ok(rendered.includes('Ship token rotation worker'), `${mode}: renders task title`)
+    if (mode === 'timeline') {
+      assert.ok(rendered.includes('"data-gantt-bar":"t_10000002"'), 'timeline renders visible gantt bar')
+      assert.ok(!rendered.includes('var(--ui-text-'), 'timeline bars never emit desktop-only --ui-text-* CSS vars')
+    }
   }
 })

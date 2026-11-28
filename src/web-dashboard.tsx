@@ -74,15 +74,27 @@ if (!SDK || !PLUGINS) {
   }
 
   const STATUS_DOT: Record<string, string> = {
-    triage: '#94a3b8',
-    todo: '#64748b',
+    triage: '#38bdf8',
+    todo: '#94a3b8',
     scheduled: '#a78bfa',
     ready: '#60a5fa',
     running: '#34d399',
     blocked: '#f59e0b',
     review: '#f472b6',
     done: '#22c55e',
-    archived: '#475569'
+    archived: '#64748b'
+  }
+
+  const STATUS_PRIORITY_RANK: Record<string, number> = {
+    running: 0,
+    review: 1,
+    blocked: 2,
+    triage: 3,
+    ready: 4,
+    scheduled: 5,
+    todo: 6,
+    done: 7,
+    archived: 8
   }
 
   const RELATION_LABELS: Record<string, string> = {
@@ -135,7 +147,81 @@ if (!SDK || !PLUGINS) {
   }
 
   function toneFor(status: string): string {
-    return STATUS_DOT[status] || statusTone(status) || '#94a3b8'
+    return STATUS_DOT[status] || '#94a3b8'
+  }
+
+  function resolveWebBarTone(rawTone: string | undefined, status: string): string {
+    if (rawTone && /^#[0-9a-fA-F]{6}$/.test(rawTone.trim())) {
+      return rawTone.trim()
+    }
+    return toneFor(status)
+  }
+
+  function hexAlpha(hexColor: string, alphaHex: string): string {
+    const clean = resolveWebBarTone(hexColor, 'todo')
+    return `${clean}${alphaHex}`
+  }
+
+  function formatDurationShort(sec: number): string {
+    const s = Math.max(0, Math.round(sec))
+    if (s < 60) return `${s}s`
+    if (s < 3600) return `${Math.round(s / 60)}m`
+    if (s < DAY) {
+      const hrs = Math.floor(s / 3600)
+      const mins = Math.round((s % 3600) / 60)
+      return mins > 0 && hrs < 6 ? `${hrs}h ${mins}m` : `${hrs}h`
+    }
+    const days = Math.floor(s / DAY)
+    const remHrs = Math.round((s % DAY) / 3600)
+    return remHrs > 0 && days < 7 ? `${days}d ${remHrs}h` : `${days}d`
+  }
+
+  function webTaskBars(task: any, now: number): any[] {
+    const coreBars = taskBars(task, now) || []
+    const isQueuedOpen =
+      task.status === 'todo' ||
+      task.status === 'ready' ||
+      task.status === 'scheduled' ||
+      task.status === 'triage'
+    if (isQueuedOpen) {
+      const created = task.created_at ?? now
+      const hasRealRuns = Array.isArray(task.runs) && task.runs.some((r: any) => r && r.started_at != null)
+      if (!hasRealRuns) {
+        return [
+          {
+            t0: created,
+            t1: Math.max(created + 1800, now),
+            kind: 'queued-wait',
+            tone: toneFor(task.status)
+          }
+        ]
+      }
+      const lastEnd = coreBars.reduce((mx: number, b: any) => Math.max(mx, b.t1 ?? b.t0 ?? 0), created)
+      if (lastEnd < now) {
+        return [
+          ...coreBars,
+          {
+            t0: lastEnd,
+            t1: Math.max(lastEnd + 1800, now),
+            kind: 'queued-wait',
+            tone: toneFor(task.status)
+          }
+        ]
+      }
+    }
+    return coreBars
+  }
+
+  function sortTasksActiveFirst(tasks: any[]): any[] {
+    return [...tasks].sort((a, b) => {
+      const ra = STATUS_PRIORITY_RANK[a.status] ?? 7
+      const rb = STATUS_PRIORITY_RANK[b.status] ?? 7
+      if (ra !== rb) return ra - rb
+      const la = lastActivity(a) ?? a.created_at ?? 0
+      const lb = lastActivity(b) ?? b.created_at ?? 0
+      if (lb !== la) return lb - la
+      return String(a.id || '').localeCompare(String(b.id || ''))
+    })
   }
 
   function formatRelation(rel?: string): string {
@@ -317,6 +403,7 @@ if (!SDK || !PLUGINS) {
     selectedTaskId,
     onOpenTask,
     showArchived,
+    scope,
     search
   }: {
     initiatives: any[]
@@ -325,6 +412,7 @@ if (!SDK || !PLUGINS) {
     selectedTaskId: string | null
     onOpenTask: (id: string) => void
     showArchived: boolean
+    scope: 'all' | 'open' | 'running' | 'blocked'
     search: string
   }) {
     const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({})
@@ -335,6 +423,9 @@ if (!SDK || !PLUGINS) {
         if (!showArchived && init.open_cards === 0 && init.status === 'archived') {
           return false
         }
+        if (scope === 'open' && init.open_cards === 0) return false
+        if (scope === 'running' && !(init.counts?.running > 0)) return false
+        if (scope === 'blocked' && !(init.counts?.blocked > 0)) return false
         if (!q) return true
         if (
           String(init.initiative || '').toLowerCase().includes(q) ||
@@ -350,7 +441,7 @@ if (!SDK || !PLUGINS) {
           return t && matchesSearch(t, q)
         })
       })
-    }, [initiatives, showArchived, search, tasksById])
+    }, [initiatives, showArchived, scope, search, tasksById])
 
     if (!filtered.length) {
       return (
@@ -364,10 +455,10 @@ if (!SDK || !PLUGINS) {
           }}
         >
           <div style={{ fontSize: '14px', fontWeight: 600, marginBottom: '6px' }}>
-            No matching initiatives on this board
+            No matching initiatives for the current filter
           </div>
           <div style={{ fontSize: '12.5px', opacity: 0.8 }}>
-            Enable &ldquo;Show archived&rdquo; to inspect completed Spark trees, or switch to List / Timeline to view standalone tasks.
+            Switch Scope to &ldquo;All&rdquo; or enable &ldquo;Show archived&rdquo; to inspect completed Spark trees.
           </div>
         </div>
       )
@@ -375,8 +466,8 @@ if (!SDK || !PLUGINS) {
 
     return (
       <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-        {filtered.map(init => {
-          const isOpen = expandedIds[init.id] ?? (init.open_cards > 0 || filtered.length <= 5)
+        {filtered.map((init, initIdx) => {
+          const isOpen = expandedIds[init.id] ?? (initIdx < 5 && init.open_cards > 0)
           const memberTasks = (init.task_ids || [])
             .map((tid: string) => tasksById.get(tid))
             .filter(Boolean)
@@ -646,9 +737,11 @@ if (!SDK || !PLUGINS) {
       writeStorage('graphArrange', next)
     }
 
-    const { layout, nodesById, activeSet } = useMemo(() => {
-      const nodes = graphNodes(tasks)
-      const edges = graphEdges(tasks)
+    const MAX_GRAPH_NODES = 240
+    const { layout, nodesById, activeSet, truncatedFrom } = useMemo(() => {
+      const capped = tasks.length > MAX_GRAPH_NODES ? sortTasksActiveFirst(tasks).slice(0, MAX_GRAPH_NODES) : tasks
+      const nodes = graphNodes(capped)
+      const edges = graphEdges(capped)
       const cardW = NODE_W + 36
       const cardH = NODE_H + 18
       const computed = layoutGraph(nodes, edges, {
@@ -657,13 +750,18 @@ if (!SDK || !PLUGINS) {
         nodeW: cardW,
         nodeH: cardH
       })
-      const map = new Map(tasks.map(t => [t.id, t]))
+      const map = new Map(capped.map(t => [t.id, t]))
       let highlighted: Set<string> | null = null
       if (selectedId && map.has(selectedId)) {
         const lin = computeLineage(nodes, edges, selectedId)
         highlighted = new Set([selectedId, ...lin.upstream, ...lin.downstream])
       }
-      return { layout: computed, nodesById: map, activeSet: highlighted }
+      return {
+        layout: computed,
+        nodesById: map,
+        activeSet: highlighted,
+        truncatedFrom: tasks.length > MAX_GRAPH_NODES ? tasks.length : 0
+      }
     }, [tasks, arrangement, selectedId])
 
     if (!tasks.length) {
@@ -740,6 +838,7 @@ if (!SDK || !PLUGINS) {
             <span style={{ marginLeft: '8px', color: 'var(--text-tertiary, #94a3b8)', fontSize: '11.5px' }}>
               {layout.nodes.length} nodes · {layout.edges.length} edges
               {layout.implied ? ` (${layout.implied} transitive hidden)` : ''}
+              {truncatedFrom ? ` · capped from ${truncatedFrom} (narrow by Initiative or Search)` : ''}
             </span>
           </div>
         </div>
@@ -935,6 +1034,8 @@ if (!SDK || !PLUGINS) {
   function WebTimelineAndListView({
     rows,
     tasks,
+    fold,
+    search,
     now,
     listMode,
     selectedId,
@@ -943,32 +1044,157 @@ if (!SDK || !PLUGINS) {
   }: {
     rows: any[]
     tasks: any[]
+    fold: Map<string, boolean>
+    search: string
     now: number
     listMode: boolean
     selectedId: string | null
     onOpenTask: (id: string) => void
     onToggleFold: (id: string, collapsed: boolean) => void
   }) {
-    const [windowSec, setWindowSec] = useState<number>(3 * DAY)
+    const [windowSec, setWindowSec] = useState<number>(() => {
+      const saved = Number(readStorage('timelineWindowSec', String(7 * DAY)))
+      return Number.isFinite(saved) && saved >= 0 ? saved : 7 * DAY
+    })
+    const [zoomFactor, setZoomFactor] = useState<number>(1)
+
+    const handleWindowChange = (val: string) => {
+      const next = Number(val)
+      setWindowSec(next)
+      writeStorage('timelineWindowSec', String(next))
+    }
+
     const domain = useMemo(() => {
       if (!windowSec) return computeDomain(tasks)
-      return { min: now - windowSec, max: Math.max(now + 1800, now) }
+      return { min: now - windowSec, max: now + Math.max(900, Math.round(windowSec * 0.02)) }
     }, [tasks, now, windowSec])
 
-    const timelineW = 920
-    const span = Math.max(3600, domain.max - domain.min)
-    const pxPerSec = timelineW / span
-    const unit = tickUnit(span)
-    const rulerTicks = useMemo(() => ticks(domain.min, domain.max, unit), [domain.min, domain.max, unit])
-    const nowX = nowLineX(now, domain.min, domain.max, pxPerSec, 0)
+    const timelineRows = useMemo(() => {
+      if (listMode || !windowSec) return rows
+      const byId = new Map(tasks.map(t => [t.id, t]))
+      const inWin = new Set<string>()
+      for (const t of tasks) {
+        const bs = webTaskBars(t, now)
+        if (bs.some((b: any) => (b.t1 ?? b.t0) >= domain.min && b.t0 <= domain.max)) {
+          inWin.add(t.id)
+        }
+      }
+      // Pull in visible ancestors so parent->child tree indentation stays coherent
+      const withAncestors = new Set(inWin)
+      const stack = [...inWin]
+      while (stack.length) {
+        const cid = stack.pop()!
+        const cur = byId.get(cid)
+        if (!cur) continue
+        for (const pid of cur.parents || []) {
+          if (!withAncestors.has(pid) && byId.has(pid)) {
+            withAncestors.add(pid)
+            stack.push(pid)
+          }
+        }
+      }
+      const subset = sortTasksActiveFirst(tasks.filter(t => withAncestors.has(t.id)))
+      return treeRows(subset, {
+        fold,
+        search,
+        selected: selectedId ? new Set([selectedId]) : new Set()
+      })
+    }, [listMode, windowSec, rows, tasks, now, domain.min, domain.max, fold, search, selectedId])
 
-    if (!rows.length) {
+    const span = Math.max(1800, domain.max - domain.min)
+    const rulerMarks = useMemo(() => {
+      if (span <= 12 * 3600) {
+        const step = 3600
+        const out: Array<{ ts: number; label: string; major: boolean }> = []
+        let t = Math.ceil(domain.min / step) * step
+        while (t <= domain.max) {
+          const d = new Date(t * 1000)
+          out.push({
+            ts: t,
+            label: d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }),
+            major: d.getHours() % 3 === 0
+          })
+          t += step
+        }
+        return out
+      }
+      if (span <= 48 * 3600) {
+        const step = 4 * 3600
+        const out: Array<{ ts: number; label: string; major: boolean }> = []
+        let t = Math.ceil(domain.min / step) * step
+        while (t <= domain.max) {
+          const d = new Date(t * 1000)
+          const isMidnight = d.getHours() === 0
+          out.push({
+            ts: t,
+            label: isMidnight
+              ? d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+              : d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }),
+            major: isMidnight
+          })
+          t += step
+        }
+        return out
+      }
+      const unit = tickUnit(span)
+      const raw = ticks(domain.min, domain.max, unit)
+      return raw
+        .filter((t: number) => t >= domain.min && t <= domain.max)
+        .map((t: number) => {
+          const d = new Date(t * 1000)
+          const label =
+            unit === 'month'
+              ? d.toLocaleDateString(undefined, { month: 'short', year: '2-digit' })
+              : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+          return { ts: t, label, major: true }
+        })
+    }, [domain.min, domain.max, span])
+
+    const nowPct = now >= domain.min && now <= domain.max ? ((now - domain.min) / span) * 100 : null
+    const displayRows = listMode ? rows : timelineRows
+
+    if (!displayRows.length) {
       return (
-        <div style={{ padding: '36px', textAlign: 'center', color: 'var(--text-secondary, #94a3b8)' }}>
-          No tasks match the current filter.
+        <div
+          style={{
+            padding: '36px 24px',
+            textAlign: 'center',
+            border: '1px solid rgba(148,163,184,0.24)',
+            borderRadius: '8px',
+            backgroundColor: 'var(--bg-card, rgba(15, 23, 42, 0.5))',
+            color: 'var(--text-secondary, #94a3b8)'
+          }}
+        >
+          <div style={{ fontSize: '14px', fontWeight: 600, marginBottom: '8px' }}>
+            {!listMode && windowSec && tasks.length > 0
+              ? 'No task bars fall inside the selected time window.'
+              : 'No tasks match the current filter.'}
+          </div>
+          {!listMode && windowSec && tasks.length > 0 ? (
+            <button
+              type="button"
+              onClick={() => handleWindowChange('0')}
+              style={{
+                padding: '6px 12px',
+                borderRadius: '6px',
+                border: '1px solid rgba(129,140,248,0.45)',
+                backgroundColor: 'rgba(99,102,241,0.18)',
+                color: '#c7d2fe',
+                fontSize: '12px',
+                fontWeight: 600,
+                cursor: 'pointer'
+              }}
+            >
+              Show Full Span ({tasks.length} tasks)
+            </button>
+          ) : null}
         </div>
       )
     }
+
+    const ganttGridCols = listMode
+      ? 'minmax(300px, 2.2fr) 130px 110px 110px 75px minmax(180px, 1.5fr)'
+      : `380px minmax(${Math.round(680 * zoomFactor)}px, ${zoomFactor > 1 ? `${Math.round(1100 * zoomFactor)}px` : '1fr'})`
 
     return (
       <div
@@ -987,25 +1213,62 @@ if (!SDK || !PLUGINS) {
               justifyContent: 'space-between',
               padding: '8px 12px',
               borderBottom: '1px solid rgba(148,163,184,0.16)',
-              gap: '8px',
+              gap: '10px',
               flexWrap: 'wrap'
             }}
           >
-            <span style={{ fontSize: '12px', color: 'var(--text-secondary, #94a3b8)' }}>
-              Timeline window
-            </span>
-            <Segmented
-              ariaLabel="Timeline span"
-              value={String(windowSec)}
-              onChange={v => setWindowSec(Number(v))}
-              options={[
-                { id: String(6 * 3600), label: '6h' },
-                { id: String(24 * 3600), label: '24h' },
-                { id: String(3 * DAY), label: '3d' },
-                { id: String(7 * DAY), label: '7d' },
-                { id: '0', label: 'Full Span' }
-              ]}
-            />
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', fontSize: '11.5px', color: 'var(--text-secondary, #94a3b8)' }}>
+              <span>
+                Showing <strong>{displayRows.length}</strong> {displayRows.length === 1 ? 'row' : 'rows'}
+                {windowSec && rows.length > displayRows.length ? ` in window (${rows.length} matching overall)` : ''}
+              </span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '10px', opacity: 0.9 }}>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                  <span style={{ width: '10px', height: '8px', borderRadius: '2px', backgroundColor: '#34d399', display: 'inline-block' }} /> Running
+                </span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                  <span style={{ width: '10px', height: '8px', borderRadius: '2px', backgroundColor: '#5b8def', display: 'inline-block' }} /> Executed Run
+                </span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                  <span style={{ width: '10px', height: '8px', borderRadius: '2px', border: '1px dashed #f59e0b', backgroundColor: '#f59e0b33', display: 'inline-block' }} /> Blocked Wait
+                </span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                  <span style={{ width: '10px', height: '8px', borderRadius: '2px', border: '1px dashed #94a3b8', backgroundColor: '#94a3b829', display: 'inline-block' }} /> Queued
+                </span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                  <span style={{ width: '10px', height: '8px', borderRadius: '2px', backgroundColor: '#22c55e', display: 'inline-block' }} /> Done
+                </span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                  <span style={{ width: '10px', height: '8px', borderRadius: '2px', backgroundColor: '#ef5350', display: 'inline-block' }} /> Failed Run
+                </span>
+              </span>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <Segmented
+                ariaLabel="Timeline zoom"
+                value={String(zoomFactor)}
+                onChange={v => setZoomFactor(Number(v))}
+                options={[
+                  { id: '1', label: 'Fit' },
+                  { id: '1.6', label: '1.6×' },
+                  { id: '2.5', label: '2.5×' }
+                ]}
+              />
+              <Segmented
+                ariaLabel="Timeline span"
+                value={String(windowSec)}
+                onChange={handleWindowChange}
+                options={[
+                  { id: String(6 * 3600), label: '6h' },
+                  { id: String(24 * 3600), label: '24h' },
+                  { id: String(3 * DAY), label: '3d' },
+                  { id: String(7 * DAY), label: '7d' },
+                  { id: String(30 * DAY), label: '30d' },
+                  { id: '0', label: 'Full Span' }
+                ]}
+              />
+            </div>
           </div>
         ) : null}
 
@@ -1013,9 +1276,7 @@ if (!SDK || !PLUGINS) {
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: listMode
-                ? 'minmax(300px, 2.2fr) 130px 110px 110px 75px minmax(180px, 1.5fr)'
-                : `380px ${timelineW}px`,
+              gridTemplateColumns: ganttGridCols,
               borderBottom: '1px solid rgba(148,163,184,0.2)',
               fontSize: '11px',
               fontWeight: 600,
@@ -1024,7 +1285,9 @@ if (!SDK || !PLUGINS) {
               backgroundColor: 'rgba(15, 23, 42, 0.75)'
             }}
           >
-            <div style={{ padding: '8px 12px' }}>Task & Lineage</div>
+            <div style={{ padding: '8px 12px', borderRight: listMode ? 'none' : '1px solid rgba(148,163,184,0.18)' }}>
+              Task & Lineage
+            </div>
             {listMode ? (
               <Fragment>
                 <div style={{ padding: '8px' }}>Spark Origin</div>
@@ -1034,43 +1297,61 @@ if (!SDK || !PLUGINS) {
                 <div style={{ padding: '8px 12px' }}>Latest Summary / Intent</div>
               </Fragment>
             ) : (
-              <div style={{ position: 'relative', height: '28px', overflow: 'hidden' }}>
-                {rulerTicks.map((t: number) => {
-                  const left = Math.round((t - domain.min) * pxPerSec)
-                  if (left < 0 || left > timelineW) return null
-                  const d = new Date(t * 1000)
-                  const lbl =
-                    unit === 'month'
-                      ? d.toLocaleDateString(undefined, { month: 'short', year: '2-digit' })
-                      : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+              <div style={{ position: 'relative', height: '30px', overflow: 'hidden' }}>
+                {rulerMarks.map(mark => {
+                  const pct = ((mark.ts - domain.min) / span) * 100
+                  if (pct < 0 || pct > 100) return null
                   return (
                     <div
-                      key={t}
+                      key={mark.ts}
                       style={{
                         position: 'absolute',
-                        left: `${left}px`,
+                        left: `${pct.toFixed(3)}%`,
                         top: 0,
                         bottom: 0,
-                        borderLeft: '1px solid rgba(148,163,184,0.2)',
-                        paddingLeft: '4px',
-                        paddingTop: '6px',
+                        borderLeft: mark.major
+                          ? '1px solid rgba(148,163,184,0.32)'
+                          : '1px dashed rgba(148,163,184,0.16)',
+                        paddingLeft: '5px',
+                        paddingTop: '7px',
                         fontSize: '10px',
+                        fontWeight: mark.major ? 600 : 400,
                         whiteSpace: 'nowrap'
                       }}
                     >
-                      {lbl}
+                      {mark.label}
                     </div>
                   )
                 })}
+                {nowPct != null ? (
+                  <div
+                    style={{
+                      position: 'absolute',
+                      left: `${nowPct.toFixed(3)}%`,
+                      top: '4px',
+                      transform: 'translateX(-50%)',
+                      padding: '1px 5px',
+                      borderRadius: '3px',
+                      backgroundColor: 'rgba(217, 70, 239, 0.25)',
+                      border: '1px solid rgba(217, 70, 239, 0.6)',
+                      color: '#f0abfc',
+                      fontSize: '9px',
+                      fontWeight: 700,
+                      pointerEvents: 'none'
+                    }}
+                  >
+                    NOW
+                  </div>
+                ) : null}
               </div>
             )}
           </div>
 
-          {rows.map((row: any, idx: number) => {
+          {displayRows.map((row: any, idx: number) => {
             const t = row.task
             const marks = treeMarks(row.depth, row.continuation, row.lastSibling)
             const shown = titleParts(t.title, true)
-            const bars = listMode ? [] : taskBars(t, now)
+            const bars = listMode ? [] : webTaskBars(t, now)
             const isSelected = selectedId === t.id
 
             return (
@@ -1080,11 +1361,9 @@ if (!SDK || !PLUGINS) {
                 onClick={() => onOpenTask(t.id)}
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: listMode
-                    ? 'minmax(300px, 2.2fr) 130px 110px 110px 75px minmax(180px, 1.5fr)'
-                    : `380px ${timelineW}px`,
+                  gridTemplateColumns: ganttGridCols,
                   alignItems: 'center',
-                  minHeight: '32px',
+                  minHeight: '34px',
                   borderBottom: '1px solid rgba(148,163,184,0.1)',
                   cursor: 'pointer',
                   backgroundColor: isSelected
@@ -1103,7 +1382,9 @@ if (!SDK || !PLUGINS) {
                     gap: '6px',
                     paddingLeft: `${marks.indent + TREE_INSET}px`,
                     paddingRight: '8px',
-                    minWidth: 0
+                    minWidth: 0,
+                    borderRight: listMode ? 'none' : '1px solid rgba(148,163,184,0.14)',
+                    height: '100%'
                   }}
                 >
                   {row.hasChildren ? (
@@ -1176,43 +1457,97 @@ if (!SDK || !PLUGINS) {
                     </div>
                   </Fragment>
                 ) : (
-                  <div style={{ position: 'relative', height: '30px', overflow: 'hidden' }}>
-                    {nowX != null && nowX >= 0 && nowX <= timelineW ? (
+                  <div style={{ position: 'relative', height: '32px', overflow: 'hidden' }}>
+                    {rulerMarks.map(mark => {
+                      const pct = ((mark.ts - domain.min) / span) * 100
+                      if (pct < 0 || pct > 100) return null
+                      return (
+                        <div
+                          key={`grid:${mark.ts}`}
+                          style={{
+                            position: 'absolute',
+                            left: `${pct.toFixed(3)}%`,
+                            top: 0,
+                            bottom: 0,
+                            width: '1px',
+                            backgroundColor: mark.major
+                              ? 'rgba(148, 163, 184, 0.09)'
+                              : 'rgba(148, 163, 184, 0.04)',
+                            pointerEvents: 'none'
+                          }}
+                        />
+                      )
+                    })}
+                    {nowPct != null ? (
                       <div
                         style={{
                           position: 'absolute',
-                          left: `${nowX}px`,
+                          left: `${nowPct.toFixed(3)}%`,
                           top: 0,
                           bottom: 0,
-                          width: '1px',
-                          backgroundColor: 'rgba(217, 70, 239, 0.55)',
-                          pointerEvents: 'none'
+                          width: '1.5px',
+                          backgroundColor: 'rgba(217, 70, 239, 0.65)',
+                          pointerEvents: 'none',
+                          zIndex: 2
                         }}
                       />
                     ) : null}
                     {bars.map((b: any, bIdx: number) => {
-                      const rawLeft = Math.round((b.t0 - domain.min) * pxPerSec)
-                      const rawRight = Math.round(((b.t1 ?? b.t0 + 3600) - domain.min) * pxPerSec)
-                      if (rawRight < 0 || rawLeft > timelineW) return null
-                      const left = Math.max(0, rawLeft)
-                      const width = Math.max(4, Math.min(timelineW - left, rawRight - left))
-                      const tone = b.tone || toneFor(t.status)
+                      const bStart = b.t0
+                      const bEnd = b.t1 ?? b.t0 + 1800
+                      if (bEnd < domain.min || bStart > domain.max) return null
+                      const clamped0 = Math.max(domain.min, bStart)
+                      const clamped1 = Math.min(domain.max, Math.max(clamped0 + 60, bEnd))
+                      const leftPct = Math.max(0, Math.min(99.4, ((clamped0 - domain.min) / span) * 100))
+                      const widthPct = Math.max(0.6, Math.min(100 - leftPct, ((clamped1 - clamped0) / span) * 100))
+                      const tone = resolveWebBarTone(b.tone, t.status)
+                      const isDashedWait =
+                        b.kind === 'todo' || b.kind === 'blocked-wait' || b.kind === 'queued-wait'
+                      const durText = formatDurationShort(Math.max(0, bEnd - bStart))
+                      const tip = `${t.title}\nStatus: ${STATUS_LABELS[t.status] || t.status}${b.outcome ? ` (${b.outcome})` : ''}\nStart: ${formatStamp(bStart)}\nEnd: ${b.isOngoing || isDashedWait ? 'now' : formatStamp(bEnd)} (${durText})`
+
                       return (
                         <div
-                          key={b.runId || bIdx}
-                          title={`${t.title} (${t.status})`}
+                          key={b.runId || `${b.kind || 'bar'}:${bIdx}`}
+                          data-gantt-bar={t.id}
+                          title={tip}
                           style={{
                             position: 'absolute',
-                            left: `${left}px`,
-                            top: '8px',
-                            height: '14px',
-                            width: `${width}px`,
-                            borderRadius: '3px',
-                            backgroundColor: b.kind === 'todo' || b.kind === 'blocked-wait' ? `${tone}22` : tone,
-                            border: b.kind === 'todo' || b.kind === 'blocked-wait' ? `1px dashed ${tone}` : 'none',
-                            opacity: b.kind === 'done-instant' ? 0.65 : 0.9
+                            left: `${leftPct.toFixed(3)}%`,
+                            width: `${widthPct.toFixed(3)}%`,
+                            minWidth: '8px',
+                            top: '7px',
+                            height: '18px',
+                            borderRadius: '4px',
+                            backgroundColor: isDashedWait ? hexAlpha(tone, '2e') : hexAlpha(tone, 'db'),
+                            border: isDashedWait
+                              ? `1px dashed ${tone}`
+                              : `1px solid ${tone}`,
+                            boxShadow: t.status === 'running' ? `0 0 8px ${hexAlpha(tone, '66')}` : 'none',
+                            display: 'flex',
+                            alignItems: 'center',
+                            padding: '0 5px',
+                            overflow: 'hidden',
+                            zIndex: 1
                           }}
-                        />
+                        >
+                          {widthPct >= 6 ? (
+                            <span
+                              style={{
+                                fontSize: '9.5px',
+                                fontWeight: 600,
+                                color: isDashedWait ? tone : '#0f172a',
+                                whiteSpace: 'nowrap',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis'
+                              }}
+                            >
+                              {isDashedWait
+                                ? `${STATUS_LABELS[t.status] || t.status} · ${durText}`
+                                : `${b.outcome || STATUS_LABELS[t.status] || t.status} · ${durText}`}
+                            </span>
+                          ) : null}
+                        </div>
                       )
                     })}
                   </div>
@@ -1674,7 +2009,10 @@ if (!SDK || !PLUGINS) {
     const [edgeMode, setEdgeMode] = useState<'lineage' | 'gates'>(() => {
       return readStorage('edgeMode', 'lineage') === 'gates' ? 'gates' : 'lineage'
     })
-    const [scope, setScope] = useState<'all' | 'open' | 'running' | 'blocked'>('all')
+    const [scope, setScope] = useState<'all' | 'open' | 'running' | 'blocked'>(() => {
+      const saved = readStorage('webScope', 'open')
+      return saved === 'all' || saved === 'running' || saved === 'blocked' ? saved : 'open'
+    })
     const [includeLineage, setIncludeLineage] = useState<boolean>(true)
     const [labelFilter, setLabelFilter] = useState<string>('')
     const [assigneeFilter, setAssigneeFilter] = useState<string>('')
@@ -1792,6 +2130,8 @@ if (!SDK || !PLUGINS) {
         }
         visible = projected.filter(t => seedIds.has(t.id))
       }
+
+      visible = sortTasksActiveFirst(visible)
 
       const rows = treeRows(visible, {
         fold,
@@ -1943,9 +2283,9 @@ if (!SDK || !PLUGINS) {
               value={viewMode}
               onChange={handleViewMode}
               options={[
-                { id: 'initiatives', label: 'Initiatives', badge: (snapshot?.initiatives || []).length },
+                { id: 'initiatives', label: 'Initiatives', badge: (snapshot?.initiatives || []).filter((i: any) => scope === 'open' ? i.open_cards > 0 : true).length },
+                { id: 'timeline', label: 'Gantt Timeline', badge: derived.visible.length },
                 { id: 'graph', label: 'Graph', badge: derived.visible.length },
-                { id: 'timeline', label: 'Timeline' },
                 { id: 'list', label: 'List' }
               ]}
             />
@@ -1953,12 +2293,16 @@ if (!SDK || !PLUGINS) {
             <Segmented
               ariaLabel="Status scope"
               value={scope}
-              onChange={v => setScope(v as any)}
+              onChange={v => {
+                const next = v as 'all' | 'open' | 'running' | 'blocked'
+                setScope(next)
+                writeStorage('webScope', next)
+              }}
               options={[
-                { id: 'all', label: 'All' },
-                { id: 'open', label: 'Open' },
-                { id: 'running', label: 'Running' },
-                { id: 'blocked', label: 'Blocked' }
+                { id: 'open', label: 'Open', badge: derived.kpis.open },
+                { id: 'running', label: 'Running', badge: derived.kpis.running },
+                { id: 'blocked', label: 'Blocked', badge: derived.kpis.blocked },
+                { id: 'all', label: 'All' }
               ]}
             />
 
@@ -2066,6 +2410,7 @@ if (!SDK || !PLUGINS) {
                   selectedTaskId={selectedTaskId}
                   onOpenTask={id => setSelectedTaskId(id)}
                   showArchived={showArchived}
+                  scope={scope}
                   search={search}
                 />
               ) : viewMode === 'graph' ? (
@@ -2078,6 +2423,8 @@ if (!SDK || !PLUGINS) {
                 <WebTimelineAndListView
                   rows={derived.rows}
                   tasks={derived.visible}
+                  fold={fold}
+                  search={search}
                   now={now}
                   listMode={viewMode === 'list'}
                   selectedId={selectedTaskId}
