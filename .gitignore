@@ -7,6 +7,7 @@ node_modules/
 .env
 .idea/
 tests/ui/.stubs/
+tests/ui/loader-hooks.mjs
 
 # Agent skills refreshed from skills-lock.json by `npm install` (postinstall,
 # `skills update`); .claude/skills and .junie/skills are tracked symlinks to

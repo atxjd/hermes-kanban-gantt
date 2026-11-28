@@ -78,4 +78,26 @@ await build({
   outfile: join(root, 'desktop', 'ws-core.js')
 })
 
+await build({
+  bundle: true,
+  format: 'iife',
+  target: 'es2022',
+  charset: 'utf8',
+  legalComments: 'eof',
+  logLevel: 'info',
+  jsx: 'transform',
+  jsxFactory: 'h',
+  jsxFragment: 'Fragment',
+  entryPoints: [join(root, 'src', 'web-dashboard.tsx')],
+  outfile: join(root, 'dashboard', 'dist', 'index.js'),
+  banner: {
+    js: [
+      '/*',
+      ' * Hermes Kanban Gantt — Web Dashboard bundle (BUILD ARTIFACT).',
+      ' * Source of truth: src/web-dashboard.tsx + src/core/ — run `npm run build` after editing.',
+      ' */'
+    ].join('\n')
+  }
+})
+
 console.log('build OK')

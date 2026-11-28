@@ -11911,6 +11911,14 @@ function TaskDrawer({ taskId, board, onClose, assignees = [], tasks = [], docked
   const [cliCopied, setCliCopied] = useState5(false);
   const [pendingUnlink, setPendingUnlink] = useState5(null);
   const relations = useMemo3(() => relationsOf(tasks, shownId), [tasks, shownId]);
+  const lineageAncestors = useMemo3(
+    () => Array.isArray(data?.task?.ancestors) ? [...data.task.ancestors].reverse() : [],
+    [data]
+  );
+  const lineageDescendants = useMemo3(
+    () => Array.isArray(data?.task?.descendants) ? data.task.descendants : [],
+    [data]
+  );
   const statusMutation = useMutation({
     mutationFn: (payload) => apiFetch(
       `/tasks/${encodeURIComponent(shownId)}/status${board ? `?board=${encodeURIComponent(board)}` : ""}`,
@@ -12215,6 +12223,18 @@ function TaskDrawer({ taskId, board, onClose, assignees = [], tasks = [], docked
       detailModal || relations.children.length === 0 ? null : jsx8(TaskRelations, {
         heading: i18n.children,
         tasks: relations.children,
+        onOpen: (id) => $openTaskId.set(id),
+        openLabel: i18n.openTask
+      }),
+      detailModal || lineageAncestors.length === 0 ? null : jsx8(TaskRelations, {
+        heading: "Origin Lineage (Spark → Current)",
+        tasks: lineageAncestors,
+        onOpen: (id) => $openTaskId.set(id),
+        openLabel: i18n.openTask
+      }),
+      detailModal || lineageDescendants.length === 0 ? null : jsx8(TaskRelations, {
+        heading: `Causal Descendants · ${lineageDescendants.length}`,
+        tasks: lineageDescendants,
         onOpen: (id) => $openTaskId.set(id),
         openLabel: i18n.openTask
       }),
@@ -12931,9 +12951,16 @@ function KanbanGanttPage() {
     setOnlyAttachments(Boolean(next));
     if (getStorage()) getStorage().set("onlyAttachments", next ? "1" : "0");
   };
+  const [edgeMode, setEdgeMode] = useState5(() => readPref("edgeMode") === "lineage" ? "lineage" : "gates");
+  const handleEdgeMode = (next) => {
+    const mode = next === "lineage" ? "lineage" : "gates";
+    setEdgeMode(mode);
+    writePref("edgeMode", mode);
+  };
   const derived = useMemo3(() => {
     if (!data || !data.tasks) return null;
-    let visible = data.tasks;
+    const baseTasks = edgeMode === "lineage" ? data.tasks.map((t) => Array.isArray(t.lineage_parents) ? { ...t, parents: t.lineage_parents, children: t.lineage_children || [] } : t) : data.tasks;
+    let visible = baseTasks;
     if (!showArchived) visible = visible.filter((t) => !t.archived);
     if (onlyAttachments) visible = visible.filter(hasAttachments);
     if (disabledStatuses.size > 0) {
@@ -12943,18 +12970,18 @@ function KanbanGanttPage() {
       visible = visible.filter((t) => t.assignee && selectedAssignees.has(t.assignee));
     }
     visible = visible.filter((t) => matchesSearch(t, search));
-    const scopeSel = boardScope(allTasks, graphScope, { lineage: graphLineage });
-    const scopeCount = scopeCounts(allTasks, {
+    const scopeSel = boardScope(baseTasks, graphScope, { lineage: graphLineage });
+    const scopeCount = scopeCounts(baseTasks, {
       lineage: graphLineage,
       only: new Set(visible.map((t) => t.id))
     });
-    const scopeHidden = scopeSel.narrows ? allTasks.filter((t) => !scopeSel.ids.has(t.id) && (showArchived || !t.archived)).length : 0;
+    const scopeHidden = scopeSel.narrows ? baseTasks.filter((t) => !scopeSel.ids.has(t.id) && (showArchived || !t.archived)).length : 0;
     if (scopeSel.narrows) {
       const kept = new Set(visible.filter((t) => scopeSel.ids.has(t.id)).map((t) => t.id));
       if (scopeSel.widens) {
-        for (const t of allTasks) if (scopeSel.ids.has(t.id) && (showArchived || !t.archived)) kept.add(t.id);
+        for (const t of baseTasks) if (scopeSel.ids.has(t.id) && (showArchived || !t.archived)) kept.add(t.id);
       }
-      visible = allTasks.filter((t) => kept.has(t.id));
+      visible = baseTasks.filter((t) => kept.has(t.id));
     }
     let periodHidden = 0;
     if (period != null && viewMode !== "timeline") {
@@ -12964,7 +12991,7 @@ function KanbanGanttPage() {
         if (withinPeriod(t, nowS, period)) kept.add(t.id);
       }
       if (graphLineage) {
-        const byId = new Map(allTasks.map((t) => [t.id, t]));
+        const byId = new Map(baseTasks.map((t) => [t.id, t]));
         const stack = [...kept];
         while (stack.length) {
           const cur = byId.get(stack.pop());
@@ -12976,8 +13003,8 @@ function KanbanGanttPage() {
           }
         }
       }
-      periodHidden = allTasks.filter((t) => !kept.has(t.id) && (showArchived || !t.archived)).length;
-      visible = allTasks.filter((t) => kept.has(t.id) && (showArchived || !t.archived));
+      periodHidden = baseTasks.filter((t) => !kept.has(t.id) && (showArchived || !t.archived)).length;
+      visible = baseTasks.filter((t) => kept.has(t.id) && (showArchived || !t.archived));
     }
     const rows2 = treeRows(visible, {
       fold,
@@ -12987,7 +13014,7 @@ function KanbanGanttPage() {
     const domain2 = computeDomain(visible);
     const allAssignees = Array.from(new Set(data.tasks.map((t) => t.assignee).filter(Boolean))).sort();
     return { rows: rows2, domain: domain2, total: visible.length, tasks: visible, allAssignees, scopeHidden: scopeHidden + periodHidden, scopeCount };
-  }, [data, allTasks, showArchived, onlyAttachments, disabledStatuses, selectedAssignees, search, fold, openTaskId, viewMode, graphScope, graphLineage, period]);
+  }, [data, allTasks, edgeMode, showArchived, onlyAttachments, disabledStatuses, selectedAssignees, search, fold, openTaskId, viewMode, graphScope, graphLineage, period]);
   const handleToggleAll = () => {
     const parents = (derived?.rows || []).filter((r) => r.hasChildren);
     if (!parents.length) return;
@@ -13648,6 +13675,24 @@ function KanbanGanttPage() {
                   // an action on it. Only the actions that write — the creation verb and the menu — live
                   // on the right, past the spacer.
                   jsx8(ViewToggle, { value: viewMode, onChange: handleViewMode }),
+                  Array.isArray(data?.tasks) && data.tasks.some((t) => Array.isArray(t.lineage_parents)) ? jsxs8("span", {
+                    role: "group",
+                    "aria-label": "Edge mode",
+                    className: "inline-flex items-center gap-0.5 rounded-[5px] bg-(--ui-bg-tertiary) p-0.5",
+                    children: [
+                      ["lineage", "Origin Lineage"],
+                      ["gates", "Execution Gates"]
+                    ].map(([id, lbl]) => jsx8("button", {
+                      type: "button",
+                      "aria-pressed": edgeMode === id,
+                      onClick: () => handleEdgeMode(id),
+                      className: cn3(
+                        "flex min-w-0 items-center justify-center rounded-[3px] px-2 py-0.5 text-[0.6875rem] font-medium whitespace-nowrap transition-colors cursor-pointer border-0",
+                        edgeMode === id ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+                      ),
+                      children: lbl
+                    }, id))
+                  }) : null,
                   // The controls that steer the CANVAS follow the view they steer: the arrangement menu
                   // (which exists only for the graph) and the zoom. They used to sit with the actions on
                   // the right, which put a slider between the reader and the one button that writes.

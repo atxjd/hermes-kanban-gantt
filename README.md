@@ -1,10 +1,20 @@
 # Hermes Kanban Gantt
 
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue?style=for-the-badge)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-273%20passed-brightgreen?style=for-the-badge)](#tests)
+[![Tests](https://img.shields.io/badge/tests-273%2B%20passed-brightgreen?style=for-the-badge)](#tests)
 [![Zero API keys](https://img.shields.io/badge/zero-API%20keys-00d26a?style=for-the-badge)](#architecture)
 
-A **Gantt timeline view** plugin for [Hermes Desktop](https://hermes-agent.nousresearch.com) — a full-page `/kanban-gantt` route that renders any Hermes kanban board as a timeline of real work (created / started / done timestamps), not a forecast planner.
+An interactive **Gantt timeline, Initiative Spark lineage, and dependency graph** plugin for [Hermes](https://hermes-agent.nousresearch.com) — rendering any Hermes Kanban board across both **Hermes Desktop** and the **Hermes Web Dashboard** (`/kanban-gantt`).
+
+## Fork Objectives & Extension Seam
+
+This public fork tracks upstream [`e-is/hermes-kanban-gantt`](https://github.com/e-is/hermes-kanban-gantt) while adding three vendor-neutral capabilities designed to stay cleanly mergeable with upstream releases:
+
+1. **Full Hermes Web Dashboard UI (`src/web-dashboard.tsx` → `dashboard/dist/index.js`):** Replaces the desktop-only placeholder card in the browser dashboard with a complete 4-view operator console (**Initiatives**, **Graph**, **Timeline**, and **List**) plus a docked **Task Detail & Lineage Drawer**, reusing the exact same pure layout and timeline cores (`src/core/gantt-core.ts` and `src/core/graph-core.ts`) as the desktop app.
+2. **Spark-to-Descendant Initiative Lineage (`Origin Lineage` vs. `Execution Gates`):** Multi-agent boards often separate *why a card exists* (causal lineage from an initial triage **Spark** through planners, epics, specialists, and splits) from *what blocks dispatch right now* (`task_links` execution prerequisites, which may invert parent/child direction when a specialist gates an epic). Both the Web Dashboard and Desktop UI provide an **Origin Lineage** vs. **Execution Gates** toggle plus top-level **Initiatives** rollups showing each Spark's original intent (`Why Now / Problem` and `Scope / Purpose`) alongside all of its descendants.
+3. **Vendor-Neutral Backend Extension Seam (`dashboard/plugin_api.py`):** Organizations with custom multi-agent metadata, lineage rules, or data-redaction boundaries can keep this fork public and inject private logic at runtime without modifying plugin source:
+   - `KANBAN_GANTT_ENRICHER="module_name:callable_name"`: Invokes `callable_name(conn, board_slug, payload, kind="snapshot" | "task")` on `GET /gantt` and `GET /tasks/{id}` using the read-only SQLite connection. Fails closed (`HTTP 503`) if configured and unavailable or failing, ensuring unredacted data is never served silently.
+   - `KANBAN_GANTT_READ_ONLY=1`: Enforces read-only mode across the FastAPI router (`HTTP 403` on all non-`GET`/`HEAD`/`OPTIONS` requests) and surfaces `"read_only": true` so UI write controls hide automatically.
 
 ```
 Kanban Gantt ── 20 ────────────────────────────────  [◄ zoom ►] [Refresh]

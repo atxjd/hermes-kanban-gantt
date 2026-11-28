@@ -1,9 +1,9 @@
 {
   "name": "kanban-gantt",
   "label": "Kanban Gantt",
-  "description": "Vue Gantt (avancement dans le temps) du board kanban : choix du board, filtrage par label, barres des taches liees, archivees masquees par defaut. L'interface vit dans la page desktop ; ce dashboard n'expose que les routes de donnees du plugin.",
+  "description": "Interactive Gantt timeline, Initiative Spark lineage, and dependency graph for Hermes Kanban boards.",
   "icon": "Timeline",
-  "version": "1.12.0",
+  "version": "1.14.0",
   "tab": {
     "path": "/kanban-gantt",
     "position": "after:kanban"

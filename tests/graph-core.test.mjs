@@ -14,11 +14,11 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { dirname, join } from 'node:path'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
-const core = await import(join(HERE, '..', 'desktop', 'graph-core.js'))
+const core = await import(pathToFileURL(join(HERE, '..', 'desktop', 'graph-core.js')).href)
 
 const {
   graphNodes, graphEdges, dedupeEdges, edgesWithin, ranks, orderRanks, rankComparator,

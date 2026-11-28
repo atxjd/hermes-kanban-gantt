@@ -3342,6 +3342,14 @@ function TaskDrawer({ taskId, board, onClose, assignees = [], tasks = [], docked
   // Parents/children come from the WHOLE board snapshot, not the filtered rows,
   // so a relation hidden by the current filter still shows up here.
   const relations = useMemo(() => relationsOf(tasks, shownId), [tasks, shownId])
+  const lineageAncestors = useMemo(
+    () => (Array.isArray(data?.task?.ancestors) ? [...data.task.ancestors].reverse() : []),
+    [data]
+  )
+  const lineageDescendants = useMemo(
+    () => (Array.isArray(data?.task?.descendants) ? data.task.descendants : []),
+    [data]
+  )
 
   const statusMutation = useMutation({
     mutationFn: payload => apiFetch(
@@ -3691,6 +3699,18 @@ function TaskDrawer({ taskId, board, onClose, assignees = [], tasks = [], docked
               detailModal || relations.children.length === 0 ? null : jsx(TaskRelations, {
                 heading: i18n.children,
                 tasks: relations.children,
+                onOpen: id => $openTaskId.set(id),
+                openLabel: i18n.openTask
+              }),
+              detailModal || lineageAncestors.length === 0 ? null : jsx(TaskRelations, {
+                heading: 'Origin Lineage (Spark → Current)',
+                tasks: lineageAncestors,
+                onOpen: id => $openTaskId.set(id),
+                openLabel: i18n.openTask
+              }),
+              detailModal || lineageDescendants.length === 0 ? null : jsx(TaskRelations, {
+                heading: `Causal Descendants · ${lineageDescendants.length}`,
+                tasks: lineageDescendants,
                 onOpen: id => $openTaskId.set(id),
                 openLabel: i18n.openTask
               }),
@@ -4568,10 +4588,21 @@ export function KanbanGanttPage() {
     setOnlyAttachments(Boolean(next))
     if (getStorage()) getStorage().set('onlyAttachments', next ? '1' : '0')
   }
+  const [edgeMode, setEdgeMode] = useState(() => readPref('edgeMode') === 'lineage' ? 'lineage' : 'gates')
+  const handleEdgeMode = next => {
+    const mode = next === 'lineage' ? 'lineage' : 'gates'
+    setEdgeMode(mode)
+    writePref('edgeMode', mode)
+  }
 
   const derived = useMemo(() => {
     if (!data || !data.tasks) return null
-    let visible = data.tasks
+    const baseTasks = edgeMode === 'lineage'
+      ? data.tasks.map(t => Array.isArray(t.lineage_parents)
+          ? { ...t, parents: t.lineage_parents, children: t.lineage_children || [] }
+          : t)
+      : data.tasks
+    let visible = baseTasks
     if (!showArchived) visible = visible.filter(t => !t.archived)
     if (onlyAttachments) visible = visible.filter(hasAttachments)
     if (disabledStatuses.size > 0) {
@@ -4587,25 +4618,25 @@ export function KanbanGanttPage() {
     // pointed at them has been dropped as dangling. Doing it here also removes the graph's old
     // exception — which is exactly why the switch looked like it worked there and did nothing in
     // the list and the timeline.
-    const scopeSel = boardScope(allTasks, graphScope, { lineage: graphLineage })
+    const scopeSel = boardScope(baseTasks, graphScope, { lineage: graphLineage })
     // The badges the scope control carries: counted on what the FUNNEL already allows, so a number
     // never promises work the view is holding back.
-    const scopeCount = scopeCounts(allTasks, {
+    const scopeCount = scopeCounts(baseTasks, {
       lineage: graphLineage,
       only: new Set(visible.map(t => t.id))
     })
     // What the scope is holding back, so the footer can say it in any mode.
     const scopeHidden = scopeSel.narrows
-      ? allTasks.filter(t => !scopeSel.ids.has(t.id) && (showArchived || !t.archived)).length
+      ? baseTasks.filter(t => !scopeSel.ids.has(t.id) && (showArchived || !t.archived)).length
       : 0
     if (scopeSel.narrows) {
       const kept = new Set(visible.filter(t => scopeSel.ids.has(t.id)).map(t => t.id))
       // A scope narrows what the funnel allows; the lineage modifier deliberately does not, since
       // the ancestry is precisely what the funnel just removed. Board order holds either way.
       if (scopeSel.widens) {
-        for (const t of allTasks) if (scopeSel.ids.has(t.id) && (showArchived || !t.archived)) kept.add(t.id)
+        for (const t of baseTasks) if (scopeSel.ids.has(t.id) && (showArchived || !t.archived)) kept.add(t.id)
       }
-      visible = allTasks.filter(t => kept.has(t.id))
+      visible = baseTasks.filter(t => kept.has(t.id))
     }
     // The time window. In the timeline the period IS the zoom — the whole board stays on the axis,
     // and filtering there would contradict the control's own meaning. The other views have no axis
@@ -4622,7 +4653,7 @@ export function KanbanGanttPage() {
       if (graphLineage) {
         // Upstream only: what a card waits for is the reason it is not moving, which is what the
         // lineage switch is for on every other filter in this bar.
-        const byId = new Map(allTasks.map(t => [t.id, t]))
+        const byId = new Map(baseTasks.map(t => [t.id, t]))
         const stack = [...kept]
         while (stack.length) {
           const cur = byId.get(stack.pop())
@@ -4634,8 +4665,8 @@ export function KanbanGanttPage() {
           }
         }
       }
-      periodHidden = allTasks.filter(t => !kept.has(t.id) && (showArchived || !t.archived)).length
-      visible = allTasks.filter(t => kept.has(t.id) && (showArchived || !t.archived))
+      periodHidden = baseTasks.filter(t => !kept.has(t.id) && (showArchived || !t.archived)).length
+      visible = baseTasks.filter(t => kept.has(t.id) && (showArchived || !t.archived))
     }
     // The fold state is applied HERE, after every filter: `buildRows` stays the
     // flat projection the tests know, `treeRows` adds the explorer grammar (which
@@ -4648,7 +4679,7 @@ export function KanbanGanttPage() {
     const domain = computeDomain(visible)
     const allAssignees = Array.from(new Set(data.tasks.map(t => t.assignee).filter(Boolean))).sort()
     return { rows, domain, total: visible.length, tasks: visible, allAssignees, scopeHidden: scopeHidden + periodHidden, scopeCount }
-  }, [data, allTasks, showArchived, onlyAttachments, disabledStatuses, selectedAssignees, search, fold, openTaskId, viewMode, graphScope, graphLineage, period])
+  }, [data, allTasks, edgeMode, showArchived, onlyAttachments, disabledStatuses, selectedAssignees, search, fold, openTaskId, viewMode, graphScope, graphLineage, period])
 
   // The header toggle: if anything the user can collapse is open, collapse it all;
   // otherwise open everything. It walks the rows, so it acts on exactly the set
@@ -5489,6 +5520,26 @@ export function KanbanGanttPage() {
               // an action on it. Only the actions that write — the creation verb and the menu — live
               // on the right, past the spacer.
               jsx(ViewToggle, { value: viewMode, onChange: handleViewMode }),
+              Array.isArray(data?.tasks) && data.tasks.some(t => Array.isArray(t.lineage_parents))
+                ? jsxs('span', {
+                    role: 'group',
+                    'aria-label': 'Edge mode',
+                    className: 'inline-flex items-center gap-0.5 rounded-[5px] bg-(--ui-bg-tertiary) p-0.5',
+                    children: [
+                      ['lineage', 'Origin Lineage'],
+                      ['gates', 'Execution Gates']
+                    ].map(([id, lbl]) => jsx('button', {
+                      type: 'button',
+                      'aria-pressed': edgeMode === id,
+                      onClick: () => handleEdgeMode(id),
+                      className: cn(
+                        'flex min-w-0 items-center justify-center rounded-[3px] px-2 py-0.5 text-[0.6875rem] font-medium whitespace-nowrap transition-colors cursor-pointer border-0',
+                        edgeMode === id ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'
+                      ),
+                      children: lbl
+                    }, id))
+                  })
+                : null,
               // The controls that steer the CANVAS follow the view they steer: the arrangement menu
               // (which exists only for the graph) and the zoom. They used to sit with the actions on
               // the right, which put a slider between the reader and the one button that writes.

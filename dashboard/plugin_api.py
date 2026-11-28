@@ -29,6 +29,7 @@ like every user plugin.
 
 from __future__ import annotations
 
+import importlib
 import json
 import base64
 import os
@@ -37,12 +38,92 @@ import shutil
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
-from fastapi import APIRouter, FastAPI, HTTPException, Query
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel
 
-router = APIRouter()
+
+def _is_read_only() -> bool:
+    return (os.environ.get("KANBAN_GANTT_READ_ONLY") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _guard_read_only(request: Request) -> None:
+    if _is_read_only() and request.method not in ("GET", "HEAD", "OPTIONS"):
+        raise HTTPException(
+            status_code=403,
+            detail="kanban-gantt is running in read-only mode (KANBAN_GANTT_READ_ONLY=1)",
+        )
+
+
+def _enricher_spec() -> str:
+    return (os.environ.get("KANBAN_GANTT_ENRICHER") or "").strip()
+
+
+def _resolve_enricher() -> Optional[Callable[..., dict[str, Any]]]:
+    spec = _enricher_spec()
+    if not spec:
+        return None
+    if ":" not in spec:
+        raise HTTPException(
+            status_code=503,
+            detail="KANBAN_GANTT_ENRICHER must have shape 'module:callable'",
+        )
+    mod_name, attr_name = (part.strip() for part in spec.split(":", 1))
+    if not mod_name or not attr_name:
+        raise HTTPException(
+            status_code=503,
+            detail="KANBAN_GANTT_ENRICHER must have non-empty module and callable names",
+        )
+    try:
+        mod = importlib.import_module(mod_name)
+        fn = getattr(mod, attr_name)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"configured KANBAN_GANTT_ENRICHER could not be loaded ({type(exc).__name__})",
+        ) from exc
+    if not callable(fn):
+        raise HTTPException(
+            status_code=503,
+            detail="configured KANBAN_GANTT_ENRICHER target is not callable",
+        )
+    return fn
+
+
+def _apply_enricher(
+    conn: sqlite3.Connection,
+    slug: str,
+    payload: dict[str, Any],
+    *,
+    kind: str,
+) -> dict[str, Any]:
+    fn = _resolve_enricher()
+    if fn is None:
+        return payload
+    try:
+        result = fn(conn, slug, payload, kind=kind)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"configured KANBAN_GANTT_ENRICHER failed ({type(exc).__name__})",
+        ) from exc
+    if not isinstance(result, dict):
+        raise HTTPException(
+            status_code=503,
+            detail="configured KANBAN_GANTT_ENRICHER did not return a dict payload",
+        )
+    return result
+
+
+router = APIRouter(dependencies=[Depends(_guard_read_only)])
 
 _TASK_COLUMNS = ("id", "title", "body", "status", "assignee", "priority",
                  "created_at", "started_at", "completed_at", "result",
@@ -459,6 +540,252 @@ def _activity_series(conn, window_sec: int = 24 * 3600, buckets: int = 24) -> di
     return out
 
 
+_SECTION_HEADING_RE = re.compile(
+    r"^\s*(?:#{1,4}\s*)?(WHY\s+NOW|PROBLEM|PURPOSE|SCOPE|GOAL)\s*:?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _first_sentence(text: str, limit: int = 220) -> str:
+    collapsed = " ".join((text or "").split()).strip()
+    if not collapsed:
+        return ""
+    if len(collapsed) <= limit:
+        return collapsed
+    return collapsed[: limit - 1].rstrip() + "…"
+
+
+def _extract_brief_fields(body: Optional[str]) -> tuple[str, str]:
+    """Extract lightweight (purpose, problem) summaries from standard Markdown/card sections."""
+    if not body:
+        return "", ""
+    sections: dict[str, list[str]] = {}
+    current: Optional[str] = None
+    in_fence = False
+    for raw_line in str(body).splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = _SECTION_HEADING_RE.match(stripped)
+        if m:
+            key = re.sub(r"\s+", " ", m.group(1).strip().upper())
+            current = "problem" if key in ("WHY NOW", "PROBLEM") else "purpose"
+            sections.setdefault(current, [])
+            continue
+        if stripped.isupper() and len(stripped) <= 32 and stripped.isalpha():
+            current = None
+            continue
+        if current is not None and stripped:
+            sections[current].append(stripped)
+    purpose = _first_sentence(" ".join(sections.get("purpose", ())))
+    problem = _first_sentence(" ".join(sections.get("problem", ())))
+    return purpose, problem
+
+
+def _populate_default_lineage(tasks: list[dict[str, Any]], bodies: dict[str, str]) -> list[dict[str, Any]]:
+    """Populate vendor-neutral Spark/Initiative lineage defaults from task_links and [Label] prefixes.
+
+    When KANBAN_GANTT_ENRICHER is unset, causal lineage mirrors task_links (`parents` -> `children`),
+    each tree's earliest root becomes `origin_id` (the Spark), and multi-card trees or labelled tasks
+    roll up into top-level `initiatives[]`.
+    """
+    by_id: dict[str, dict[str, Any]] = {t["id"]: t for t in tasks if isinstance(t, dict) and t.get("id")}
+
+    # Iterative cycle-safe origin & descendant discovery
+    descendants_by_id: dict[str, list[str]] = {}
+    origin_by_id: dict[str, str] = {}
+    for tid, rec in by_id.items():
+        purpose, problem = _extract_brief_fields(bodies.get(tid))
+        rec.setdefault("purpose", purpose)
+        rec.setdefault("problem", problem)
+        rec.setdefault("lineage_parents", list(rec.get("parents") or []))
+        rec.setdefault("lineage_children", list(rec.get("children") or []))
+        rec.setdefault("lineage_relation", "task_link" if rec["lineage_parents"] else "")
+
+        # Walk upstream to earliest root
+        cur = tid
+        seen_up = {tid}
+        while True:
+            ups = [p for p in (by_id.get(cur, {}).get("parents") or []) if p in by_id and p not in seen_up]
+            if not ups:
+                break
+            ups.sort(key=lambda pid: (int(by_id[pid].get("created_at") or 0), pid))
+            nxt = ups[0]
+            seen_up.add(nxt)
+            cur = nxt
+        origin_by_id[tid] = cur
+
+        # Walk downstream for descendants count
+        seen_down: set[str] = set()
+        ordered_down: list[str] = []
+        stack = list(reversed([c for c in (rec.get("children") or []) if c in by_id]))
+        while stack:
+            cid = stack.pop()
+            if cid in seen_down or cid == tid:
+                continue
+            seen_down.add(cid)
+            ordered_down.append(cid)
+            for gc in reversed([c for c in (by_id[cid].get("children") or []) if c in by_id]):
+                if gc not in seen_down:
+                    stack.append(gc)
+        descendants_by_id[tid] = ordered_down
+
+    for tid, rec in by_id.items():
+        oid = origin_by_id[tid]
+        origin_rec = by_id.get(oid, rec)
+        init_label = rec.get("label") or origin_rec.get("label") or ""
+        rec["origin_id"] = oid
+        rec["origin_title"] = origin_rec.get("title") or oid
+        rec["initiative"] = init_label
+        rec["descendant_count"] = len(descendants_by_id[tid])
+
+    # Build generic initiatives[] rollup
+    by_origin: dict[str, list[str]] = {}
+    for tid in by_id:
+        by_origin.setdefault(origin_by_id[tid], []).append(tid)
+
+    groups: dict[str, list[str]] = {}
+    for oid, members in by_origin.items():
+        origin_rec = by_id.get(oid, by_id[members[0]])
+        has_family = len(members) > 1 or origin_rec.get("descendant_count", 0) > 0
+        is_triage = origin_rec.get("status") == "triage"
+        explicit_lbl = origin_rec.get("label")
+        if not explicit_lbl and not has_family and not is_triage:
+            continue
+        gkey = f"label:{str(explicit_lbl).lower()}" if explicit_lbl else f"spark:{oid}"
+        groups.setdefault(gkey, []).extend(members)
+
+    open_statuses = {"triage", "todo", "scheduled", "ready", "running", "blocked", "review"}
+    initiatives: list[dict[str, Any]] = []
+    for gkey, member_ids in groups.items():
+        mset = set(member_ids)
+        roots = [
+            m for m in member_ids
+            if not any(p in mset for p in (by_id[m].get("lineage_parents") or []))
+        ]
+        cands = roots or member_ids
+        spark_id = min(cands, key=lambda m: (int(by_id[m].get("created_at") or 0), m))
+        spark = by_id[spark_id]
+        ordered = sorted(member_ids, key=lambda m: (int(by_id[m].get("created_at") or 0), m))
+        counts: dict[str, int] = {}
+        open_cards = 0
+        last_act = 0
+        created_vals: list[int] = []
+        for mid in ordered:
+            t = by_id[mid]
+            st = str(t.get("status") or "todo")
+            counts[st] = counts.get(st, 0) + 1
+            if st in open_statuses:
+                open_cards += 1
+            c_at = int(t.get("created_at") or 0)
+            if c_at > 0:
+                created_vals.append(c_at)
+            for ts_key in ("completed_at", "run_ended_at", "run_started_at", "started_at", "created_at"):
+                val = t.get(ts_key)
+                if isinstance(val, (int, float)) and int(val) > last_act:
+                    last_act = int(val)
+        initiatives.append({
+            "id": gkey,
+            "initiative": spark.get("initiative") or spark.get("label") or spark_id,
+            "origin_id": spark_id,
+            "title": spark.get("title") or spark_id,
+            "status": spark.get("status") or "",
+            "assignee": spark.get("assignee") or "",
+            "purpose": spark.get("purpose") or "",
+            "problem": spark.get("problem") or "",
+            "created_at": min(created_vals) if created_vals else 0,
+            "last_activity_at": last_act,
+            "counts": counts,
+            "total_cards": len(ordered),
+            "open_cards": open_cards,
+            "descendant_count": max(0, len(ordered) - 1),
+            "task_ids": ordered,
+        })
+
+    initiatives.sort(
+        key=lambda item: (
+            0 if item["open_cards"] > 0 else 1,
+            -(item["counts"].get("blocked", 0) * 4 + item["counts"].get("running", 0) * 3),
+            -int(item.get("last_activity_at") or 0),
+            item["id"],
+        )
+    )
+    return initiatives
+
+
+def _populate_default_task_lineage(conn: sqlite3.Connection, detail: dict[str, Any]) -> None:
+    """Populate default `origin_id`, `ancestors`, `descendants`, `purpose`, and `problem` on `/tasks/{id}`."""
+    tid = str(detail.get("id") or "")
+    purpose, problem = _extract_brief_fields(detail.get("body"))
+    detail.setdefault("purpose", purpose)
+    detail.setdefault("problem", problem)
+    detail.setdefault("lineage_parents", list(detail.get("parents") or []))
+    detail.setdefault("lineage_children", list(detail.get("children") or []))
+    detail.setdefault("lineage_relation", "task_link" if detail["lineage_parents"] else "")
+
+    rows = {
+        r[0]: {"title": r[1] or r[0], "status": r[2] or "", "assignee": r[3] or ""}
+        for r in conn.execute("SELECT id, title, status, assignee FROM tasks")
+    }
+    p_map: dict[str, list[str]] = {}
+    c_map: dict[str, list[str]] = {}
+    for p_id, c_id in conn.execute("SELECT parent_id, child_id FROM task_links"):
+        p_map.setdefault(c_id, []).append(p_id)
+        c_map.setdefault(p_id, []).append(c_id)
+
+    ancestors: list[dict[str, Any]] = []
+    seen_up = {tid}
+    cur = tid
+    while len(ancestors) < 32:
+        ups = [p for p in sorted(p_map.get(cur, ())) if p in rows and p not in seen_up]
+        if not ups:
+            break
+        nxt = ups[0]
+        seen_up.add(nxt)
+        meta = rows[nxt]
+        ancestors.append({
+            "id": nxt,
+            "title": meta["title"],
+            "status": meta["status"],
+            "assignee": meta["assignee"],
+            "relation": "task_link",
+        })
+        cur = nxt
+
+    descendants: list[dict[str, Any]] = []
+    seen_down = {tid}
+    stack: list[tuple[str, int]] = [(c, 1) for c in reversed(sorted(c_map.get(tid, ()))) if c in rows]
+    while stack:
+        cid, depth = stack.pop()
+        if cid in seen_down:
+            continue
+        seen_down.add(cid)
+        meta = rows[cid]
+        descendants.append({
+            "id": cid,
+            "title": meta["title"],
+            "status": meta["status"],
+            "assignee": meta["assignee"],
+            "relation": "task_link",
+            "depth": depth,
+        })
+        for gc in reversed(sorted(c_map.get(cid, ()))):
+            if gc in rows and gc not in seen_down:
+                stack.append((gc, depth + 1))
+
+    origin_id = ancestors[-1]["id"] if ancestors else tid
+    origin_title = rows.get(origin_id, {}).get("title") or detail.get("title") or origin_id
+    detail.setdefault("origin_id", origin_id)
+    detail.setdefault("origin_title", origin_title)
+    detail.setdefault("initiative", detail.get("label") or _label_of(origin_title) or "")
+    detail.setdefault("descendant_count", len(descendants))
+    detail.setdefault("ancestors", ancestors)
+    detail.setdefault("descendants", descendants)
+
+
 def _read_gantt(slug: str) -> dict:
     if slug == "all" or slug == "*":
         return _read_gantt_all()
@@ -470,7 +797,7 @@ def _read_gantt(slug: str) -> dict:
         summaries, comment_counts = _card_meta(conn)
         activity = _activity_series(conn)
         rows = conn.execute(
-            "SELECT id, title, status, assignee, priority, created_at, started_at, completed_at, "
+            "SELECT id, title, body, status, assignee, priority, created_at, started_at, completed_at, "
             "block_kind, NULL AS run_started_at, NULL AS run_ended_at "
             "FROM tasks"
         ).fetchall()
@@ -484,9 +811,11 @@ def _read_gantt(slug: str) -> dict:
             parents.setdefault(child_id, []).append(parent_id)
 
         tasks: list[dict] = []
+        bodies: dict[str, str] = {}
         label_counts: dict[str, int] = {}
         for row in rows:
             rec = _task_summary(row, board_slug=slug)
+            bodies[rec["id"]] = row["body"] or ""
             rec["runs"] = []
             rec.update(runs.get(rec["id"], {}))  # real execution window & runs, if any
             # Whether to draw a paperclip — the files themselves are fetched on demand,
@@ -507,13 +836,18 @@ def _read_gantt(slug: str) -> dict:
             ({"label": k, "count": v} for k, v in label_counts.items()),
             key=lambda item: (-item["count"], item["label"]),
         )
-
-        return {
+        initiatives = _populate_default_lineage(tasks, bodies)
+        snapshot = {
             "board": slug,
             "generated_at": int(time.time()),
+            "read_only": _is_read_only(),
             "tasks": tasks,
             "labels": labels,
+            "initiatives": initiatives,
         }
+        snapshot = _apply_enricher(conn, slug, snapshot, kind="snapshot")
+        snapshot["read_only"] = _is_read_only()
+        return snapshot
     finally:
         conn.close()
 
@@ -522,51 +856,29 @@ def _read_gantt_all() -> dict:
     """Snapshot aggregating tasks, runs and labels from ALL discovered boards."""
     boards_info = list_boards().get("boards", [])
     all_tasks: list[dict] = []
+    all_initiatives: list[dict] = []
     label_counts: dict[str, int] = {}
 
     for b in boards_info:
         bslug = b["slug"]
         try:
-            conn = _connect(bslug, ro=True)
-            conn.row_factory = sqlite3.Row
+            board_snap = _read_gantt(bslug)
+        except HTTPException as exc:
+            if exc.status_code == 503 and "KANBAN_GANTT_ENRICHER" in str(exc.detail):
+                raise
+            continue
         except Exception:
             continue
-        try:
-            runs = _run_windows(conn)
-            activity = _activity_series(conn)
-            rows = conn.execute(
-                "SELECT id, title, status, assignee, priority, created_at, started_at, completed_at, "
-                "block_kind, NULL AS run_started_at, NULL AS run_ended_at "
-                "FROM tasks"
-            ).fetchall()
-
-            parents: dict[str, list[str]] = {}
-            children: dict[str, list[str]] = {}
-            for parent_id, child_id in conn.execute(
-                "SELECT parent_id, child_id FROM task_links"
-            ):
-                children.setdefault(parent_id, []).append(child_id)
-                parents.setdefault(child_id, []).append(parent_id)
-
-            # One query per board, like the runs above.
-            attachment_counts = _attachment_counts(conn)
-            summaries, comment_counts = _card_meta(conn)
-            for row in rows:
-                rec = _task_summary(row, board_slug=bslug)
-                rec["runs"] = []
-                rec.update(runs.get(rec["id"], {}))
-                rec["attachment_count"] = attachment_counts.get(rec["id"], 0)
-                rec["latest_summary"] = summaries.get(rec["id"], "")
-                rec["comment_count"] = comment_counts.get(rec["id"], 0)
-                rec["children"] = children.get(rec["id"], [])
-                rec["parents"] = parents.get(rec["id"], [])
-                if rec["id"] in activity:
-                    rec["activity"] = activity[rec["id"]]
-                all_tasks.append(rec)
-                if rec["label"]:
-                    label_counts[rec["label"]] = label_counts.get(rec["label"], 0) + 1
-        finally:
-            conn.close()
+        for rec in board_snap.get("tasks", ()):
+            all_tasks.append(rec)
+            if rec.get("label"):
+                lbl = str(rec["label"])
+                label_counts[lbl] = label_counts.get(lbl, 0) + 1
+        for init in board_snap.get("initiatives", ()):
+            item = dict(init)
+            item.setdefault("board", bslug)
+            item["id"] = f"{bslug}:{item['id']}"
+            all_initiatives.append(item)
 
     labels = sorted(
         ({"label": k, "count": v} for k, v in label_counts.items()),
@@ -576,8 +888,10 @@ def _read_gantt_all() -> dict:
     return {
         "board": "all",
         "generated_at": int(time.time()),
+        "read_only": _is_read_only(),
         "tasks": all_tasks,
         "labels": labels,
+        "initiatives": all_initiatives,
     }
 
 
@@ -773,7 +1087,9 @@ def get_task(task_id: str, board: Optional[str] = Query(None)):
             ] if row is not None else []
         except Exception:
             detail["diagnostics"] = []
-        return {"task": detail}
+        _populate_default_task_lineage(conn, detail)
+        detail = _apply_enricher(conn, slug, detail, kind="task")
+        return {"task": detail, "read_only": _is_read_only()}
     finally:
         conn.close()
 
@@ -1759,11 +2075,14 @@ def remove_parent(task_id: str, parent_id: str, board: Optional[str] = Query(Non
 
 @router.get("/meta")
 def _meta():
+    ro = _is_read_only()
     return {
         "name": "kanban-gantt",
         "board": _resolve_board(None),
         "endpoint": "/gantt",
-        "writes": True,
+        "writes": not ro,
+        "read_only": ro,
+        "enricher_configured": bool(_enricher_spec()),
     }
 
 

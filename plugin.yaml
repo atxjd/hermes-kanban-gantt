@@ -1,16 +1,20 @@
 name: kanban-gantt
-version: "1.13.2"
-description: "Gantt timeline view for the Hermes kanban boards — a full /kanban-gantt desktop page with board switching, real-time status bars (created/started/done timestamps), dependencies, filters, bulk actions and a task detail drawer. The interface is the desktop page; the web dashboard serves the plugin's data routes and a page that points to it. Zero API keys."
+version: "1.14.0"
+description: "Interactive Gantt timeline, Initiative Spark lineage, and dependency graph for Hermes kanban boards — ships both the Hermes Desktop page and a full Hermes Web Dashboard UI (/kanban-gantt), plus a vendor-neutral backend extension seam (KANBAN_GANTT_ENRICHER + KANBAN_GANTT_READ_ONLY). Zero API keys."
 author: e-is
 kind: standalone
 requires_hermes: ">=0.21.5"
 platforms: []
-# The plugin needs no credentials. This is the one switch it reads, declared so the
-# setup wizard and `hermes plugins info` describe it instead of it being folklore:
-# with the push route off, the page falls back to its 60 s poll and the Refresh
-# button appears again.
 optional_env:
   - name: KANBAN_GANTT_WS
     description: "Set to 0 on the gateway to disable the plugin's /events push route; the page then falls back to its 60 s poll and shows a Refresh button again."
     prompt: "Leave it unset for live updates."
+    password: false
+  - name: KANBAN_GANTT_READ_ONLY
+    description: "Set to 1/true to enforce read-only dashboard/API mode (all non-GET/HEAD/OPTIONS routes return HTTP 403 and UI write controls hide)."
+    prompt: "Set to 1 for read-only operator dashboards."
+    password: false
+  - name: KANBAN_GANTT_ENRICHER
+    description: "Optional Python module:callable hook (fn(conn, slug, payload, kind='snapshot'|'task')) invoked on /gantt and /tasks/{id} to project custom causal lineage, initiative rollups, or redaction policies. Fails closed (HTTP 503) if configured and unavailable."
+    prompt: "Leave unset for built-in task_links lineage."
     password: false
