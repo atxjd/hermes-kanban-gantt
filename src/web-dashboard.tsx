@@ -129,7 +129,12 @@ if (!SDK || !PLUGINS) {
   }
 
   async function apiGet(path: string): Promise<any> {
-    const res = await fetch(`${API_ROOT}${path}`, {
+    const url = `${API_ROOT}${path}`
+    if (typeof SDK?.fetchJSON === 'function') {
+      return SDK.fetchJSON(url)
+    }
+    const fetcher = typeof SDK?.authedFetch === 'function' ? SDK.authedFetch : fetch
+    const res = await fetcher(url, {
       headers: { Accept: 'application/json' },
       credentials: 'same-origin'
     })

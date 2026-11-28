@@ -2860,7 +2860,12 @@ End: ${b.isOngoing || isDashedWait ? "now" : formatStamp(bEnd)} (${durText})`;
       task_link: "task link"
     };
     async function apiGet(path) {
-      const res = await fetch(`${API_ROOT}${path}`, {
+      const url = `${API_ROOT}${path}`;
+      if (typeof SDK?.fetchJSON === "function") {
+        return SDK.fetchJSON(url);
+      }
+      const fetcher = typeof SDK?.authedFetch === "function" ? SDK.authedFetch : fetch;
+      const res = await fetcher(url, {
         headers: { Accept: "application/json" },
         credentials: "same-origin"
       });
