@@ -1,5 +1,5 @@
 name: kanban-gantt
-version: "1.14.1"
+version: "1.15.0"
 description: "Interactive Gantt timeline, Initiative Spark lineage, and dependency graph for Hermes kanban boards — ships both the Hermes Desktop page and a full Hermes Web Dashboard UI (/kanban-gantt), plus a vendor-neutral backend extension seam (KANBAN_GANTT_ENRICHER + KANBAN_GANTT_READ_ONLY). Zero API keys."
 author: e-is
 kind: standalone
@@ -15,6 +15,6 @@ optional_env:
     prompt: "Set to 1 for read-only operator dashboards."
     password: false
   - name: KANBAN_GANTT_ENRICHER
-    description: "Optional Python module:callable hook (fn(conn, slug, payload, kind='snapshot'|'task')) invoked on /gantt and /tasks/{id} to project custom causal lineage, initiative rollups, or redaction policies. Fails closed (HTTP 503) if configured and unavailable."
+    description: "Optional Python module:callable hook (fn(conn, slug, payload, kind='snapshot'|'task')) invoked on /gantt and /tasks/{id} to project custom causal lineage, initiative rollups, grouped views (groups[]), or redaction policies. Fails closed (HTTP 503) if configured and unavailable."
     prompt: "Leave unset for built-in task_links lineage."
     password: false

@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.15.0 — a grouped view of open work, when an enricher supplies the groups
+
+An enricher can now sort open cards into groups of its own, and the web dashboard shows them as one
+column per group. Each card carries a reason line, the cards it waits on, its next wake time, and its
+finished prerequisites, which stay collapsed under it until opened. A finished card is never a row of
+its own in this view.
+
+- The snapshot fields are optional: `groups`, `groups_label` and `default_view`, plus `group_note`,
+  `waiting_on` and `wake_at` on each task. The README documents the shape.
+- `default_view` picks the landing view until the reader chooses one. The saved choice moved to a
+  versioned key (`webViewMode.v2`), so a view saved before this release does not hide the new default.
+- With no enricher, or one that returns no `groups`, the dashboard is unchanged: the view and its tab
+  do not appear and Initiatives stays the landing view.
+- No backend change: `GET /gantt` already returned the enricher's fields as they were.
+
 ## 1.13.2 — the catalogue's frames are light again
 
 The screenshots shipped with the catalog entry were captured in a dark shell. `scripts/shots.py` wrote

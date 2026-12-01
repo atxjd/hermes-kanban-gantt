@@ -1407,6 +1407,175 @@
           })) : null
         );
       }));
+    }, wakeLabel = function(wakeAt, now) {
+      const at = Number(wakeAt);
+      if (!Number.isFinite(at) || at <= 0) return "";
+      if (at >= now) {
+        const until = relativeAge(now, at, AGE_UNITS);
+        return until === AGE_UNITS.now ? "wakes now" : `wakes in ${until}`;
+      }
+      const late = relativeAge(at, now, AGE_UNITS);
+      return late === AGE_UNITS.now ? "wake due now" : `wake ${late} overdue`;
+    }, waitingOnIds = function(task, tasksById) {
+      if (Array.isArray(task.waiting_on)) return task.waiting_on;
+      const parents = task.exec_parents || task.parents || [];
+      return parents.filter((id) => {
+        const parent = tasksById.get(id);
+        return parent && !FINISHED_STATUSES.has(parent.status);
+      });
+    }, finishedPrerequisites = function(task, tasksById) {
+      const parents = task.exec_parents || task.parents || [];
+      return parents.map((id) => tasksById.get(id)).filter((parent) => parent && FINISHED_STATUSES.has(parent.status));
+    }, CardChip = function({ task, id, onOpenTask }) {
+      const title = task ? titleParts(task.title, true).text || task.title || id : id;
+      const status = task?.status || "";
+      return /* @__PURE__ */ h(
+        "button",
+        {
+          type: "button",
+          title: `${id}${status ? ` (${STATUS_LABELS[status] || status})` : ""}: ${title}`,
+          onClick: (e) => {
+            e.stopPropagation();
+            onOpenTask(id);
+          },
+          style: {
+            display: "inline-flex",
+            alignItems: "center",
+            gap: "4px",
+            maxWidth: "100%",
+            padding: "1px 6px",
+            borderRadius: "4px",
+            border: `1px solid ${hexAlpha(toneFor(status), "55")}`,
+            backgroundColor: hexAlpha(toneFor(status), "14"),
+            color: "var(--text-secondary, #cbd5e1)",
+            fontSize: "10.5px",
+            cursor: "pointer"
+          }
+        },
+        /* @__PURE__ */ h("span", { style: { width: "6px", height: "6px", borderRadius: "999px", backgroundColor: toneFor(status), flexShrink: 0 } }),
+        /* @__PURE__ */ h("span", { style: { fontFamily: "monospace", flexShrink: 0 } }, shortId(id)),
+        /* @__PURE__ */ h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, title)
+      );
+    }, GroupsView = function({
+      groups,
+      tasksById,
+      now,
+      selectedTaskId,
+      onOpenTask,
+      matchTask
+    }) {
+      const [collapsed, setCollapsed] = useState({});
+      const [openPrereqs, setOpenPrereqs] = useState({});
+      return /* @__PURE__ */ h(
+        "div",
+        {
+          "data-groups-view": "true",
+          style: {
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))",
+            gap: "12px",
+            alignItems: "start"
+          }
+        },
+        (groups || []).map((group) => {
+          const tone = resolveWebBarTone(group.tone, "todo");
+          const members = (group.task_ids || []).map((id) => tasksById.get(id)).filter((task) => task && matchTask(task));
+          const isCollapsed = Boolean(collapsed[group.id]);
+          return /* @__PURE__ */ h(
+            "section",
+            {
+              key: group.id,
+              "data-group-id": group.id,
+              style: {
+                border: "1px solid rgba(148, 163, 184, 0.24)",
+                borderTop: `3px solid ${tone}`,
+                borderRadius: "8px",
+                backgroundColor: "var(--bg-card, rgba(15, 23, 42, 0.55))",
+                overflow: "hidden"
+              }
+            },
+            /* @__PURE__ */ h(
+              "button",
+              {
+                type: "button",
+                onClick: () => setCollapsed((prev) => ({ ...prev, [group.id]: !isCollapsed })),
+                title: isCollapsed ? "Show cards" : "Hide cards",
+                style: {
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "3px",
+                  width: "100%",
+                  padding: "10px 12px",
+                  border: "none",
+                  background: "transparent",
+                  color: "inherit",
+                  textAlign: "left",
+                  cursor: "pointer"
+                }
+              },
+              /* @__PURE__ */ h("span", { style: { display: "flex", alignItems: "center", gap: "8px" } }, /* @__PURE__ */ h("span", { style: { fontSize: "13.5px", fontWeight: 700 } }, group.label || group.id), /* @__PURE__ */ h("span", { style: { fontSize: "13px", fontWeight: 700, color: tone, fontVariantNumeric: "tabular-nums" } }, members.length), /* @__PURE__ */ h("span", { style: { marginLeft: "auto", fontSize: "11px", opacity: 0.6 } }, isCollapsed ? "+" : "−")),
+              group.description ? /* @__PURE__ */ h("span", { style: { fontSize: "11px", color: "var(--text-tertiary, #94a3b8)", lineHeight: 1.35 } }, group.description) : null
+            ),
+            isCollapsed ? null : /* @__PURE__ */ h("div", { style: { maxHeight: "72vh", overflowY: "auto" } }, members.length === 0 ? /* @__PURE__ */ h("div", { style: { padding: "10px 12px", fontSize: "11.5px", color: "var(--text-tertiary, #94a3b8)" } }, "Nothing here.") : null, members.map((task) => {
+              const shown = titleParts(task.title, true);
+              const waits = waitingOnIds(task, tasksById);
+              const finished = finishedPrerequisites(task, tasksById);
+              const showFinished = Boolean(openPrereqs[`${group.id}:${task.id}`]);
+              const wake = wakeLabel(task.wake_at, now);
+              return /* @__PURE__ */ h(
+                "div",
+                {
+                  key: task.id,
+                  "data-group-task": task.id,
+                  onClick: () => onOpenTask(task.id),
+                  style: {
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "4px",
+                    padding: "8px 12px",
+                    cursor: "pointer",
+                    borderTop: "1px solid rgba(148, 163, 184, 0.12)",
+                    backgroundColor: selectedTaskId === task.id ? "rgba(99, 102, 241, 0.16)" : "transparent"
+                  }
+                },
+                /* @__PURE__ */ h("div", { style: { display: "flex", alignItems: "flex-start", gap: "6px" } }, /* @__PURE__ */ h(StatusPill, { status: task.status }), /* @__PURE__ */ h(
+                  "span",
+                  {
+                    title: task.title,
+                    style: { fontSize: "12.5px", fontWeight: 600, lineHeight: 1.35, minWidth: 0, overflowWrap: "anywhere" }
+                  },
+                  shown.text || task.title
+                )),
+                /* @__PURE__ */ h("div", { style: { display: "flex", flexWrap: "wrap", gap: "6px", fontSize: "11px", color: "var(--text-tertiary, #94a3b8)" } }, /* @__PURE__ */ h("span", { style: { fontFamily: "monospace" } }, shortId(task.id)), /* @__PURE__ */ h("span", null, task.assignee || "unassigned"), /* @__PURE__ */ h("span", null, "· ", relativeAge(lastActivity(task), now, AGE_UNITS) || "—"), wake ? /* @__PURE__ */ h("span", { style: { color: tone } }, "· ", wake) : null),
+                task.group_note ? /* @__PURE__ */ h("div", { style: { fontSize: "11.5px", lineHeight: 1.4, color: "var(--text-secondary, #cbd5e1)", overflowWrap: "anywhere" } }, task.group_note) : null,
+                waits.length > 0 ? /* @__PURE__ */ h("div", { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "4px" } }, /* @__PURE__ */ h("span", { style: { fontSize: "10.5px", color: "var(--text-tertiary, #94a3b8)" } }, "Waiting on"), waits.map((id) => /* @__PURE__ */ h(CardChip, { key: id, id, task: tasksById.get(id), onOpenTask }))) : null,
+                finished.length > 0 ? /* @__PURE__ */ h("div", { style: { display: "flex", flexDirection: "column", gap: "3px" } }, /* @__PURE__ */ h(
+                  "button",
+                  {
+                    type: "button",
+                    "data-finished-prerequisites": task.id,
+                    onClick: (e) => {
+                      e.stopPropagation();
+                      const key = `${group.id}:${task.id}`;
+                      setOpenPrereqs((prev) => ({ ...prev, [key]: !showFinished }));
+                    },
+                    style: {
+                      alignSelf: "flex-start",
+                      padding: 0,
+                      border: "none",
+                      background: "transparent",
+                      color: "var(--text-tertiary, #94a3b8)",
+                      fontSize: "10.5px",
+                      cursor: "pointer"
+                    }
+                  },
+                  `${showFinished ? "▾" : "▸"} ${finished.length} finished prerequisite${finished.length === 1 ? "" : "s"}`
+                ), showFinished ? /* @__PURE__ */ h("div", { style: { display: "flex", flexDirection: "column", gap: "3px", paddingLeft: "12px" } }, finished.map((parent) => /* @__PURE__ */ h(CardChip, { key: parent.id, id: parent.id, task: parent, onOpenTask }))) : null) : null
+              );
+            }))
+          );
+        })
+      );
     }, WebGraphView = function({
       tasks,
       selectedId,
@@ -2426,8 +2595,8 @@ End: ${b.isOngoing || isDashedWait ? "now" : formatStamp(bEnd)} (${durText})`;
       const [loading, setLoading] = useState(true);
       const [error, setError] = useState(null);
       const [viewMode, setViewMode] = useState(() => {
-        const saved = readStorage("webViewMode", "initiatives");
-        return saved === "graph" || saved === "timeline" || saved === "list" ? saved : "initiatives";
+        const saved = readStorage(VIEW_STORAGE_KEY, "");
+        return VIEW_IDS.includes(saved) ? saved : "";
       });
       const [edgeMode, setEdgeMode] = useState(() => {
         return readStorage("edgeMode", "lineage") === "gates" ? "gates" : "lineage";
@@ -2486,10 +2655,19 @@ End: ${b.isOngoing || isDashedWait ? "now" : formatStamp(bEnd)} (${durText})`;
         setSelectedTaskId(null);
       };
       const handleViewMode = (next) => {
-        const m = next;
-        setViewMode(m);
-        writeStorage("webViewMode", m);
+        if (!VIEW_IDS.includes(next)) return;
+        setViewMode(next);
+        writeStorage(VIEW_STORAGE_KEY, next);
       };
+      const groups = Array.isArray(snapshot?.groups) ? snapshot.groups : [];
+      const hasGroups = Array.isArray(snapshot?.groups);
+      const fallbackView = (() => {
+        const wanted = snapshot?.default_view;
+        if (wanted === "groups") return hasGroups ? "groups" : "initiatives";
+        return VIEW_IDS.includes(wanted) ? wanted : "initiatives";
+      })();
+      const activeView = !viewMode || viewMode === "groups" && !hasGroups ? fallbackView : viewMode;
+      const groupedCount = groups.reduce((sum, g) => sum + (g && g.task_ids || []).length, 0);
       const handleEdgeMode = (next) => {
         const m = next === "gates" ? "gates" : "lineage";
         setEdgeMode(m);
@@ -2558,6 +2736,15 @@ End: ${b.isOngoing || isDashedWait ? "now" : formatStamp(bEnd)} (${durText})`;
         return { projected, tasksById, visible, rows, assignees, labels, kpis };
       }, [snapshot, edgeMode, showArchived, labelFilter, assigneeFilter, search, scope, includeLineage, fold, selectedTaskId]);
       const now = Math.floor(Date.now() / 1e3);
+      const matchGroupedTask = (t) => {
+        if (labelFilter && (t.initiative || t.label || "") !== labelFilter) return false;
+        if (assigneeFilter && (t.assignee || "") !== assigneeFilter) return false;
+        if (scope === "running" && t.status !== "running") return false;
+        if (scope === "blocked" && t.status !== "blocked") return false;
+        const q = search.trim().toLowerCase();
+        if (!q) return true;
+        return matchesSearch(t, q) || String(t.group_note || "").toLowerCase().includes(q) || String(t.initiative || "").toLowerCase().includes(q);
+      };
       return /* @__PURE__ */ h("div", { className: cn("flex flex-col gap-3 p-4"), style: { minHeight: "100%" } }, /* @__PURE__ */ h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "10px" } }, /* @__PURE__ */ h("div", { style: { display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" } }, /* @__PURE__ */ h("h1", { style: { margin: 0, fontSize: "18px", fontWeight: 700 } }, "Kanban Initiatives & Lineage"), /* @__PURE__ */ h(
         "select",
         {
@@ -2662,9 +2849,10 @@ End: ${b.isOngoing || isDashedWait ? "now" : formatStamp(bEnd)} (${durText})`;
         Segmented,
         {
           ariaLabel: "Primary view",
-          value: viewMode,
+          value: activeView,
           onChange: handleViewMode,
           options: [
+            ...hasGroups ? [{ id: "groups", label: String(snapshot?.groups_label || "Groups"), badge: groupedCount }] : [],
             { id: "initiatives", label: "Initiatives", badge: (snapshot?.initiatives || []).filter((i) => scope === "open" ? i.open_cards > 0 : true).length },
             { id: "timeline", label: "Gantt Timeline", badge: derived.visible.length },
             { id: "graph", label: "Graph", badge: derived.visible.length },
@@ -2755,7 +2943,17 @@ End: ${b.isOngoing || isDashedWait ? "now" : formatStamp(bEnd)} (${durText})`;
             width: "210px"
           }
         }
-      ))), error ? /* @__PURE__ */ h("div", { style: { padding: "16px", borderRadius: "8px", backgroundColor: "rgba(239,68,68,0.12)", border: "1px solid rgba(239,68,68,0.35)", color: "#fca5a5" } }, "Failed to load board snapshot: ", error) : loading && !snapshot ? /* @__PURE__ */ h("div", { style: { padding: "32px", textAlign: "center", color: "var(--text-secondary, #94a3b8)" } }, "Loading Kanban lineage snapshot…") : /* @__PURE__ */ h("div", { style: { display: "flex", alignItems: "flex-start", gap: "12px" } }, /* @__PURE__ */ h("div", { style: { flex: 1, minWidth: 0 } }, viewMode === "initiatives" ? /* @__PURE__ */ h(
+      ))), error ? /* @__PURE__ */ h("div", { style: { padding: "16px", borderRadius: "8px", backgroundColor: "rgba(239,68,68,0.12)", border: "1px solid rgba(239,68,68,0.35)", color: "#fca5a5" } }, "Failed to load board snapshot: ", error) : loading && !snapshot ? /* @__PURE__ */ h("div", { style: { padding: "32px", textAlign: "center", color: "var(--text-secondary, #94a3b8)" } }, "Loading Kanban lineage snapshot…") : /* @__PURE__ */ h("div", { style: { display: "flex", alignItems: "flex-start", gap: "12px" } }, /* @__PURE__ */ h("div", { style: { flex: 1, minWidth: 0 } }, activeView === "groups" ? /* @__PURE__ */ h(
+        GroupsView,
+        {
+          groups,
+          tasksById: derived.tasksById,
+          now,
+          selectedTaskId,
+          onOpenTask: (id) => setSelectedTaskId(id),
+          matchTask: matchGroupedTask
+        }
+      ) : activeView === "initiatives" ? /* @__PURE__ */ h(
         InitiativesView,
         {
           initiatives: snapshot?.initiatives || [],
@@ -2767,7 +2965,7 @@ End: ${b.isOngoing || isDashedWait ? "now" : formatStamp(bEnd)} (${durText})`;
           scope,
           search
         }
-      ) : viewMode === "graph" ? /* @__PURE__ */ h(
+      ) : activeView === "graph" ? /* @__PURE__ */ h(
         WebGraphView,
         {
           tasks: derived.visible,
@@ -2782,7 +2980,7 @@ End: ${b.isOngoing || isDashedWait ? "now" : formatStamp(bEnd)} (${durText})`;
           fold,
           search,
           now,
-          listMode: viewMode === "list",
+          listMode: activeView === "list",
           selectedId: selectedTaskId,
           onOpenTask: (id) => setSelectedTaskId(id),
           onToggleFold: (id, collapsed) => {
@@ -2813,6 +3011,8 @@ End: ${b.isOngoing || isDashedWait ? "now" : formatStamp(bEnd)} (${durText})`;
     const cn = SDK.utils?.cn || ((...parts) => parts.filter(Boolean).join(" "));
     const API_ROOT = "/api/plugins/kanban-gantt";
     const STORAGE_PREFIX = "hermes-kanban-gantt:";
+    const VIEW_STORAGE_KEY = "webViewMode.v2";
+    const VIEW_IDS = ["groups", "initiatives", "graph", "timeline", "list"];
     const STATUS_LABELS = {
       triage: "Triage",
       todo: "Todo",
@@ -2880,6 +3080,8 @@ End: ${b.isOngoing || isDashedWait ? "now" : formatStamp(bEnd)} (${durText})`;
       }
       return res.json();
     }
+    const FINISHED_STATUSES = /* @__PURE__ */ new Set(["done", "archived"]);
+    const AGE_UNITS = { now: "now", m: "m", h: "h", d: "d", w: "w", mo: "mo", y: "y" };
     PLUGINS.register("kanban-gantt", KanbanGanttWebPage);
   }
 })();

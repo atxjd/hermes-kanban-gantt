@@ -60,6 +60,8 @@ if (!SDK || !PLUGINS) {
 
   const API_ROOT = '/api/plugins/kanban-gantt'
   const STORAGE_PREFIX = 'hermes-kanban-gantt:'
+  const VIEW_STORAGE_KEY = 'webViewMode.v2'
+  const VIEW_IDS = ['groups', 'initiatives', 'graph', 'timeline', 'list']
 
   const STATUS_LABELS: Record<string, string> = {
     triage: 'Triage',
@@ -719,6 +721,256 @@ if (!SDK || !PLUGINS) {
                 </div>
               ) : null}
             </div>
+          )
+        })}
+      </div>
+    )
+  }
+
+  const FINISHED_STATUSES = new Set(['done', 'archived'])
+  const AGE_UNITS = { now: 'now', m: 'm', h: 'h', d: 'd', w: 'w', mo: 'mo', y: 'y' }
+
+  /** When a card is next due to wake, as "wakes in 3h" or "wake 2h overdue". */
+  function wakeLabel(wakeAt: unknown, now: number): string {
+    const at = Number(wakeAt)
+    if (!Number.isFinite(at) || at <= 0) return ''
+    if (at >= now) {
+      const until = relativeAge(now, at, AGE_UNITS)
+      return until === AGE_UNITS.now ? 'wakes now' : `wakes in ${until}`
+    }
+    const late = relativeAge(at, now, AGE_UNITS)
+    return late === AGE_UNITS.now ? 'wake due now' : `wake ${late} overdue`
+  }
+
+  /**
+   * Cards this one waits on. An enricher's `waiting_on` list wins (an empty list
+   * means "nothing on the board"); without one, the open execution prerequisites.
+   */
+  function waitingOnIds(task: any, tasksById: Map<string, any>): string[] {
+    if (Array.isArray(task.waiting_on)) return task.waiting_on
+    const parents: string[] = task.exec_parents || task.parents || []
+    return parents.filter(id => {
+      const parent = tasksById.get(id)
+      return parent && !FINISHED_STATUSES.has(parent.status)
+    })
+  }
+
+  /** Finished execution prerequisites: shown collapsed under the card that needed them. */
+  function finishedPrerequisites(task: any, tasksById: Map<string, any>): any[] {
+    const parents: string[] = task.exec_parents || task.parents || []
+    return parents
+      .map(id => tasksById.get(id))
+      .filter((parent: any) => parent && FINISHED_STATUSES.has(parent.status))
+  }
+
+  function CardChip({ task, id, onOpenTask }: { task: any; id: string; onOpenTask: (id: string) => void }) {
+    const title = task ? titleParts(task.title, true).text || task.title || id : id
+    const status = task?.status || ''
+    return (
+      <button
+        type="button"
+        title={`${id}${status ? ` (${STATUS_LABELS[status] || status})` : ''}: ${title}`}
+        onClick={(e: any) => {
+          e.stopPropagation()
+          onOpenTask(id)
+        }}
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: '4px',
+          maxWidth: '100%',
+          padding: '1px 6px',
+          borderRadius: '4px',
+          border: `1px solid ${hexAlpha(toneFor(status), '55')}`,
+          backgroundColor: hexAlpha(toneFor(status), '14'),
+          color: 'var(--text-secondary, #cbd5e1)',
+          fontSize: '10.5px',
+          cursor: 'pointer'
+        }}
+      >
+        <span style={{ width: '6px', height: '6px', borderRadius: '999px', backgroundColor: toneFor(status), flexShrink: 0 }} />
+        <span style={{ fontFamily: 'monospace', flexShrink: 0 }}>{shortId(id)}</span>
+        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{title}</span>
+      </button>
+    )
+  }
+
+  /**
+   * Open cards in the groups an enricher supplies (`snapshot.groups`): one column
+   * per group, in the enricher's order. Each card shows its reason line
+   * (`group_note`), the cards it waits on, its wake time, and its finished
+   * prerequisites collapsed beneath it.
+   */
+  function GroupsView({
+    groups,
+    tasksById,
+    now,
+    selectedTaskId,
+    onOpenTask,
+    matchTask
+  }: {
+    groups: any[]
+    tasksById: Map<string, any>
+    now: number
+    selectedTaskId: string | null
+    onOpenTask: (id: string) => void
+    matchTask: (task: any) => boolean
+  }) {
+    const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
+    const [openPrereqs, setOpenPrereqs] = useState<Record<string, boolean>>({})
+
+    return (
+      <div
+        data-groups-view="true"
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
+          gap: '12px',
+          alignItems: 'start'
+        }}
+      >
+        {(groups || []).map(group => {
+          const tone = resolveWebBarTone(group.tone, 'todo')
+          const members = (group.task_ids || [])
+            .map((id: string) => tasksById.get(id))
+            .filter((task: any) => task && matchTask(task))
+          const isCollapsed = Boolean(collapsed[group.id])
+          return (
+            <section
+              key={group.id}
+              data-group-id={group.id}
+              style={{
+                border: '1px solid rgba(148, 163, 184, 0.24)',
+                borderTop: `3px solid ${tone}`,
+                borderRadius: '8px',
+                backgroundColor: 'var(--bg-card, rgba(15, 23, 42, 0.55))',
+                overflow: 'hidden'
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => setCollapsed(prev => ({ ...prev, [group.id]: !isCollapsed }))}
+                title={isCollapsed ? 'Show cards' : 'Hide cards'}
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '3px',
+                  width: '100%',
+                  padding: '10px 12px',
+                  border: 'none',
+                  background: 'transparent',
+                  color: 'inherit',
+                  textAlign: 'left',
+                  cursor: 'pointer'
+                }}
+              >
+                <span style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <span style={{ fontSize: '13.5px', fontWeight: 700 }}>{group.label || group.id}</span>
+                  <span style={{ fontSize: '13px', fontWeight: 700, color: tone, fontVariantNumeric: 'tabular-nums' }}>
+                    {members.length}
+                  </span>
+                  <span style={{ marginLeft: 'auto', fontSize: '11px', opacity: 0.6 }}>{isCollapsed ? '+' : '−'}</span>
+                </span>
+                {group.description ? (
+                  <span style={{ fontSize: '11px', color: 'var(--text-tertiary, #94a3b8)', lineHeight: 1.35 }}>
+                    {group.description}
+                  </span>
+                ) : null}
+              </button>
+
+              {isCollapsed ? null : (
+                <div style={{ maxHeight: '72vh', overflowY: 'auto' }}>
+                  {members.length === 0 ? (
+                    <div style={{ padding: '10px 12px', fontSize: '11.5px', color: 'var(--text-tertiary, #94a3b8)' }}>
+                      Nothing here.
+                    </div>
+                  ) : null}
+                  {members.map((task: any) => {
+                    const shown = titleParts(task.title, true)
+                    const waits = waitingOnIds(task, tasksById)
+                    const finished = finishedPrerequisites(task, tasksById)
+                    const showFinished = Boolean(openPrereqs[`${group.id}:${task.id}`])
+                    const wake = wakeLabel(task.wake_at, now)
+                    return (
+                      <div
+                        key={task.id}
+                        data-group-task={task.id}
+                        onClick={() => onOpenTask(task.id)}
+                        style={{
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '4px',
+                          padding: '8px 12px',
+                          cursor: 'pointer',
+                          borderTop: '1px solid rgba(148, 163, 184, 0.12)',
+                          backgroundColor: selectedTaskId === task.id ? 'rgba(99, 102, 241, 0.16)' : 'transparent'
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'flex-start', gap: '6px' }}>
+                          <StatusPill status={task.status} />
+                          <span
+                            title={task.title}
+                            style={{ fontSize: '12.5px', fontWeight: 600, lineHeight: 1.35, minWidth: 0, overflowWrap: 'anywhere' }}
+                          >
+                            {shown.text || task.title}
+                          </span>
+                        </div>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', fontSize: '11px', color: 'var(--text-tertiary, #94a3b8)' }}>
+                          <span style={{ fontFamily: 'monospace' }}>{shortId(task.id)}</span>
+                          <span>{task.assignee || 'unassigned'}</span>
+                          <span>· {relativeAge(lastActivity(task), now, AGE_UNITS) || '—'}</span>
+                          {wake ? <span style={{ color: tone }}>· {wake}</span> : null}
+                        </div>
+                        {task.group_note ? (
+                          <div style={{ fontSize: '11.5px', lineHeight: 1.4, color: 'var(--text-secondary, #cbd5e1)', overflowWrap: 'anywhere' }}>
+                            {task.group_note}
+                          </div>
+                        ) : null}
+                        {waits.length > 0 ? (
+                          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '4px' }}>
+                            <span style={{ fontSize: '10.5px', color: 'var(--text-tertiary, #94a3b8)' }}>Waiting on</span>
+                            {waits.map((id: string) => (
+                              <CardChip key={id} id={id} task={tasksById.get(id)} onOpenTask={onOpenTask} />
+                            ))}
+                          </div>
+                        ) : null}
+                        {finished.length > 0 ? (
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                            <button
+                              type="button"
+                              data-finished-prerequisites={task.id}
+                              onClick={(e: any) => {
+                                e.stopPropagation()
+                                const key = `${group.id}:${task.id}`
+                                setOpenPrereqs(prev => ({ ...prev, [key]: !showFinished }))
+                              }}
+                              style={{
+                                alignSelf: 'flex-start',
+                                padding: 0,
+                                border: 'none',
+                                background: 'transparent',
+                                color: 'var(--text-tertiary, #94a3b8)',
+                                fontSize: '10.5px',
+                                cursor: 'pointer'
+                              }}
+                            >
+                              {`${showFinished ? '▾' : '▸'} ${finished.length} finished prerequisite${finished.length === 1 ? '' : 's'}`}
+                            </button>
+                            {showFinished ? (
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', paddingLeft: '12px' }}>
+                                {finished.map((parent: any) => (
+                                  <CardChip key={parent.id} id={parent.id} task={parent} onOpenTask={onOpenTask} />
+                                ))}
+                              </div>
+                            ) : null}
+                          </div>
+                        ) : null}
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+            </section>
           )
         })}
       </div>
@@ -2007,9 +2259,11 @@ if (!SDK || !PLUGINS) {
     const [loading, setLoading] = useState<boolean>(true)
     const [error, setError] = useState<string | null>(null)
 
-    const [viewMode, setViewMode] = useState<'initiatives' | 'graph' | 'timeline' | 'list'>(() => {
-      const saved = readStorage('webViewMode', 'initiatives')
-      return saved === 'graph' || saved === 'timeline' || saved === 'list' ? saved : 'initiatives'
+    // '' until the reader picks a view; the snapshot's `default_view` applies until then.
+    // The key is versioned so a view saved before grouped views existed does not hide them.
+    const [viewMode, setViewMode] = useState<string>(() => {
+      const saved = readStorage(VIEW_STORAGE_KEY, '')
+      return VIEW_IDS.includes(saved) ? saved : ''
     })
     const [edgeMode, setEdgeMode] = useState<'lineage' | 'gates'>(() => {
       return readStorage('edgeMode', 'lineage') === 'gates' ? 'gates' : 'lineage'
@@ -2074,10 +2328,21 @@ if (!SDK || !PLUGINS) {
     }
 
     const handleViewMode = (next: string) => {
-      const m = next as 'initiatives' | 'graph' | 'timeline' | 'list'
-      setViewMode(m)
-      writeStorage('webViewMode', m)
+      if (!VIEW_IDS.includes(next)) return
+      setViewMode(next)
+      writeStorage(VIEW_STORAGE_KEY, next)
     }
+
+    // Grouped view: present only when the snapshot carries `groups` (an enricher supplies them).
+    const groups: any[] = Array.isArray(snapshot?.groups) ? snapshot.groups : []
+    const hasGroups = Array.isArray(snapshot?.groups)
+    const fallbackView = (() => {
+      const wanted = snapshot?.default_view
+      if (wanted === 'groups') return hasGroups ? 'groups' : 'initiatives'
+      return VIEW_IDS.includes(wanted) ? wanted : 'initiatives'
+    })()
+    const activeView = !viewMode || (viewMode === 'groups' && !hasGroups) ? fallbackView : viewMode
+    const groupedCount = groups.reduce((sum: number, g: any) => sum + ((g && g.task_ids) || []).length, 0)
 
     const handleEdgeMode = (next: string) => {
       const m = next === 'gates' ? 'gates' : 'lineage'
@@ -2161,6 +2426,21 @@ if (!SDK || !PLUGINS) {
     }, [snapshot, edgeMode, showArchived, labelFilter, assigneeFilter, search, scope, includeLineage, fold, selectedTaskId])
 
     const now = Math.floor(Date.now() / 1000)
+
+    // The same filters the other views apply, for cards shown in a group.
+    const matchGroupedTask = (t: any): boolean => {
+      if (labelFilter && (t.initiative || t.label || '') !== labelFilter) return false
+      if (assigneeFilter && (t.assignee || '') !== assigneeFilter) return false
+      if (scope === 'running' && t.status !== 'running') return false
+      if (scope === 'blocked' && t.status !== 'blocked') return false
+      const q = search.trim().toLowerCase()
+      if (!q) return true
+      return (
+        matchesSearch(t, q) ||
+        String(t.group_note || '').toLowerCase().includes(q) ||
+        String(t.initiative || '').toLowerCase().includes(q)
+      )
+    }
 
     return (
       <div className={cn('flex flex-col gap-3 p-4')} style={{ minHeight: '100%' }}>
@@ -2285,9 +2565,12 @@ if (!SDK || !PLUGINS) {
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             <Segmented
               ariaLabel="Primary view"
-              value={viewMode}
+              value={activeView}
               onChange={handleViewMode}
               options={[
+                ...(hasGroups
+                  ? [{ id: 'groups', label: String(snapshot?.groups_label || 'Groups'), badge: groupedCount }]
+                  : []),
                 { id: 'initiatives', label: 'Initiatives', badge: (snapshot?.initiatives || []).filter((i: any) => scope === 'open' ? i.open_cards > 0 : true).length },
                 { id: 'timeline', label: 'Gantt Timeline', badge: derived.visible.length },
                 { id: 'graph', label: 'Graph', badge: derived.visible.length },
@@ -2407,7 +2690,16 @@ if (!SDK || !PLUGINS) {
         ) : (
           <div style={{ display: 'flex', alignItems: 'flex-start', gap: '12px' }}>
             <div style={{ flex: 1, minWidth: 0 }}>
-              {viewMode === 'initiatives' ? (
+              {activeView === 'groups' ? (
+                <GroupsView
+                  groups={groups}
+                  tasksById={derived.tasksById}
+                  now={now}
+                  selectedTaskId={selectedTaskId}
+                  onOpenTask={id => setSelectedTaskId(id)}
+                  matchTask={matchGroupedTask}
+                />
+              ) : activeView === 'initiatives' ? (
                 <InitiativesView
                   initiatives={snapshot?.initiatives || []}
                   tasksById={derived.tasksById}
@@ -2418,7 +2710,7 @@ if (!SDK || !PLUGINS) {
                   scope={scope}
                   search={search}
                 />
-              ) : viewMode === 'graph' ? (
+              ) : activeView === 'graph' ? (
                 <WebGraphView
                   tasks={derived.visible}
                   selectedId={selectedTaskId}
@@ -2431,7 +2723,7 @@ if (!SDK || !PLUGINS) {
                   fold={fold}
                   search={search}
                   now={now}
-                  listMode={viewMode === 'list'}
+                  listMode={activeView === 'list'}
                   selectedId={selectedTaskId}
                   onOpenTask={id => setSelectedTaskId(id)}
                   onToggleFold={(id, collapsed) => {

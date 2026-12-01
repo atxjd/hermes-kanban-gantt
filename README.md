@@ -15,6 +15,15 @@ This public fork tracks upstream [`e-is/hermes-kanban-gantt`](https://github.com
 3. **Vendor-Neutral Backend Extension Seam (`dashboard/plugin_api.py`):** Organizations with custom multi-agent metadata, lineage rules, or data-redaction boundaries can keep this fork public and inject private logic at runtime without modifying plugin source:
    - `KANBAN_GANTT_ENRICHER="module_name:callable_name"`: Invokes `callable_name(conn, board_slug, payload, kind="snapshot" | "task")` on `GET /gantt` and `GET /tasks/{id}` using the read-only SQLite connection. Fails closed (`HTTP 503`) if configured and unavailable or failing, ensuring unredacted data is never served silently.
    - `KANBAN_GANTT_READ_ONLY=1`: Enforces read-only mode across the FastAPI router (`HTTP 403` on all non-`GET`/`HEAD`/`OPTIONS` requests) and surfaces `"read_only": true` so UI write controls hide automatically.
+4. **Grouped view from enricher-supplied groups (web dashboard):** An enricher may sort open cards into its own groups. When the `GET /gantt` snapshot carries them, the web dashboard adds a view that shows one column per group, in the order given. Each card shows its reason line, the cards it waits on, its wake time, and its finished prerequisites collapsed beneath it. With no enricher, or one that returns no `groups`, nothing changes. The fields are all optional:
+   - snapshot `groups`: `[{ "id", "label", "description"?, "tone"? ("#rrggbb"), "task_ids": [...] }]`, in display order;
+   - snapshot `groups_label`: the view's tab label (default `Groups`);
+   - snapshot `default_view`: `groups`, `initiatives`, `graph`, `timeline` or `list`, used until the reader picks a view (the choice is saved under `webViewMode.v2`);
+   - task `group_note`: one short reason line;
+   - task `waiting_on`: card ids it waits on (an empty list means "nothing on the board"; without the field the open execution prerequisites are shown);
+   - task `wake_at`: epoch seconds of its next scheduled wake.
+
+   Finished prerequisites are the task's own `task_links` parents whose status is `done` or `archived`; they come from the snapshot, not from the enricher.
 
 ```
 Kanban Gantt ── 20 ────────────────────────────────  [◄ zoom ►] [Refresh]

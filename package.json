@@ -1,6 +1,6 @@
 {
   "name": "hermes-kanban-gantt",
-  "version": "1.14.1",
+  "version": "1.15.0",
   "private": true,
   "type": "module",
   "description": "Gantt timeline, Initiative Spark lineage, and dependency graph for Hermes kanban boards (Desktop + Web Dashboard).",
